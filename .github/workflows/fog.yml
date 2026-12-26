@@ -1,0 +1,18 @@
+name: fog
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: git clone --recursive https://github.com/Project-Silicium/Mu-Silicium.git
+
+      - run: ./setup_env.sh -p apt
+        working-directory: Mu-Silicium
+
+      - run: python3 build_uefi.py -d fog
+        working-directory: Mu-Silicium
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uefi-fog
+          path: Mu-Silicium/*.img

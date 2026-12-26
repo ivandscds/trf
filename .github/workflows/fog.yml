@@ -1,18 +1,36 @@
 name: fog
+
 on: workflow_dispatch
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - run: git clone --recursive https://github.com/Project-Silicium/Mu-Silicium.git
+      - name: Instalar Mono
+        run: sudo apt-get update && sudo apt-get install -y mono-complete
 
-      - run: ./setup_env.sh -p apt
+      - name: Clonar
+        run: git clone --recursive https://github.com/Project-Silicium/Mu-Silicium.git
+
+      - name: Dependencias
+        run: ./setup_env.sh -p apt
         working-directory: Mu-Silicium
 
-      - run: python3 build_uefi.py -d fog
+      - name: Compilar
+        run: python3 build_uefi.py -d fog
         working-directory: Mu-Silicium
 
-      - uses: actions/upload-artifact@v4
+      - name: Subir imagen
+        uses: actions/upload-artifact@v4
         with:
           name: uefi-fog
           path: Mu-Silicium/*.img
+          if-no-files-found: error
+
+      - name: Subir logs si falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: Mu-Silicium/Build/**/*.txt

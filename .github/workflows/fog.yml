@@ -17,6 +17,9 @@ jobs:
         run: ./setup_env.sh -p apt
         working-directory: Mu-Silicium
 
+      - name: Actualizar certificados de Mono
+        run: sudo cert-sync /etc/ssl/certs/ca-certificates.crt
+
       - name: Compilar
         run: python3 build_uefi.py -d fog
         working-directory: Mu-Silicium

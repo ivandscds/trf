@@ -7,33 +7,33 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
+      - uses: actions/checkout@v4
+
       - name: Instalar Mono
         run: sudo apt-get update && sudo apt-get install -y mono-complete ca-certificates-mono
 
       - name: Clonar
         run: git clone --recursive https://github.com/Project-Silicium/Mu-Silicium.git
 
+      - name: Usar mi DTB
+        run: cp fog.dtb Mu-Silicium/Resources/DTBs/fog.dtb
+
       - name: Dependencias
         run: ./setup_env.sh -p apt
         working-directory: Mu-Silicium
 
-      - name: Actualizar certificados de Mono
+      - name: Certificados
         run: sudo update-ca-certificates -f
 
       - name: Compilar
-        run: python3 build_uefi.py -d fog
+        run: python3 build_uefi.py -d fog -r DEBUG
         working-directory: Mu-Silicium
 
-      - name: Subir imagen
+      - name: Subir resultado
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: uefi-fog
-          path: Mu-Silicium/*.img
-          if-no-files-found: error
-
-      - name: Subir logs si falla
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: logs
-          path: Mu-Silicium/Build/**/*.txt
+          path: |
+            Mu-Silicium/*.img
+            Mu-Silicium/Build/**/*.txt

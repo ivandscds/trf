@@ -46,8 +46,13 @@ jobs:
       - name: Usar DSDT de spes (prueba)
         run: cp Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/spes/DSDT.aml Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/fog/DSDT.aml
 
+      - name: Sin UsbConfig (prueba)
+        run: |
+          cd Mu-Silicium/Platforms/Xiaomi/fogPkg/Include
+          sed -i '/INF .*UsbConfigDxe/d' DXE.inc APRIORI.inc
+      
       - name: Compilar
-        run: python3 build_uefi.py -d fog
+        run: python3 build_uefi.py -d fog -r debug
         working-directory: Mu-Silicium
 
       - name: Subir resultado

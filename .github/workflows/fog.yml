@@ -18,6 +18,24 @@ jobs:
       - name: Usar mi DTB
         run: cp fog.dtb Mu-Silicium/Resources/DTBs/fog.dtb
 
+      - name: Corregir memoria
+        run: |
+          python3 - <<'EOF'
+          import re
+          f = 'Mu-Silicium/Platforms/Xiaomi/fogPkg/Library/MemoryMapLib/MemoryMapLib.c'
+          s = open(f).read()
+          s = re.sub(r'("DXE Heap",\s+)0x60000000', r'\g<1>0x63900000', s)
+          model = re.search(r'^.*\{"PIL Reserved".*$', s, re.M).group(0)
+          zonas = [(0x45E00000,0x140000), (0x45FFF000,0x1000), (0x46200000,0x1E00000),
+                   (0x54F00000,0x1717000), (0x60000000,0x3900000)]
+          new = ''
+          for i,(a,n) in enumerate(zonas):
+              new += model.replace('"PIL Reserved"', f'"DTB Reserved {i}"').replace('0x4AB00000', f'0x{a:08X}').replace('0x0A400000', f'0x{n:08X}') + '\n'
+          s = s.replace(model + '\n', model + '\n' + new, 1)
+          assert s.count('DTB Reserved') == 5 and '0x63900000' in s
+          open(f, 'w').write(s)
+          EOF
+
       - name: Dependencias
         run: ./setup_env.sh -p apt
         working-directory: Mu-Silicium
@@ -25,17 +43,6 @@ jobs:
       - name: Certificados
         run: sudo update-ca-certificates -f
 
-      - name: Mover DXE Heap
-        run: |
-          f=Mu-Silicium/Platforms/Xiaomi/fogPkg/Library/MemoryMapLib/MemoryMapLib.c
-          sed -i '/"DXE Heap"/s/0x60000000/0x63900000/' "$f"
-          grep '"DXE Heap".*0x63900000' "$f"
-
-      - name: Quitar USB y FAT (prueba)
-        run: |
-          cd Mu-Silicium/Platforms/Xiaomi/fogPkg/Include
-          sed -i -e '/INF .*Usb/d' -e '/INF .*Fat\.inf/d' DXE.inc APRIORI.inc
-          
       - name: Compilar
         run: python3 build_uefi.py -d fog -r DEBUG
         working-directory: Mu-Silicium

@@ -32,7 +32,7 @@ jobs:
           grep '"DXE Heap".*0x63900000' "$f"
       
       - name: Compilar
-        run: python3 build_uefi.py -d fog -r DEBUG
+        run: python3 build_uefi.py -d fog
         working-directory: Mu-Silicium
 
       - name: Subir resultado

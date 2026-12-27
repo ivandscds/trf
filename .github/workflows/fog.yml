@@ -25,6 +25,12 @@ jobs:
       - name: Certificados
         run: sudo update-ca-certificates -f
 
+      - name: Mover DXE Heap
+        run: |
+          f=Mu-Silicium/Platforms/Xiaomi/fogPkg/Library/MemoryMapLib/MemoryMapLib.c
+          sed -i '/"DXE Heap"/s/0x60000000/0x63900000/' "$f"
+          grep '"DXE Heap".*0x63900000' "$f"
+      
       - name: Compilar
         run: python3 build_uefi.py -d fog -r DEBUG
         working-directory: Mu-Silicium

@@ -52,7 +52,7 @@ jobs:
           sed -i '/INF .*UsbConfigDxe/d' DXE.inc APRIORI.inc
       
       - name: Compilar
-        run: python3 build_uefi.py -d fog -r debug
+        run: python3 build_uefi.py -d fog -r DEBUG
         working-directory: Mu-Silicium
 
       - name: Subir resultado

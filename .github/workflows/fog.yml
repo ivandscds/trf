@@ -43,6 +43,9 @@ jobs:
       - name: Certificados
         run: sudo update-ca-certificates -f
 
+      - name: Usar DSDT de spes (prueba)
+        run: cp Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/spes/DSDT.aml Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/fog/DSDT.aml
+
       - name: Compilar
         run: python3 build_uefi.py -d fog
         working-directory: Mu-Silicium

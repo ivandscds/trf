@@ -31,10 +31,10 @@ jobs:
           sed -i '/"DXE Heap"/s/0x60000000/0x63900000/' "$f"
           grep '"DXE Heap".*0x63900000' "$f"
 
-      - name: Quitar USB y PMIC (prueba)
+      - name: Quitar USB y FAT (prueba)
         run: |
           cd Mu-Silicium/Platforms/Xiaomi/fogPkg/Include
-          sed -i -e '/INF .*Usb/d' -e '/INF .*PmicDxe/d' DXE.inc APRIORI.inc
+          sed -i -e '/INF .*Usb/d' -e '/INF .*Fat\.inf/d' DXE.inc APRIORI.inc
           
       - name: Compilar
         run: python3 build_uefi.py -d fog -r DEBUG

@@ -43,13 +43,6 @@ jobs:
       - name: Certificados
         run: sudo update-ca-certificates -f
 
-      - name: Usar DSDT de spes (prueba)
-        run: cp Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/spes/DSDT.aml Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/fog/DSDT.aml
-
-      - name: Sin UsbConfig (prueba)
-        run: |
-          cd Mu-Silicium/Platforms/Xiaomi/fogPkg/Include
-          sed -i '/INF .*UsbConfigDxe/d' DXE.inc APRIORI.inc
       - name: Sin UsbConfig (prueba)
         run: |
           cd Mu-Silicium/Platforms/Xiaomi/fogPkg/Include
@@ -60,11 +53,13 @@ jobs:
           python3 - <<'EOF'
           f = 'Mu-Silicium/Binaries/fog/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.efi'
           d = bytearray(open(f, 'rb').read())
-          assert d[0xAB6C:0xAB70] == bytes.fromhex('e0031f2a')
-          d[0xAB6C:0xAB70] = bytes.fromhex('20008052')
+          for off, old, new in [(0xAB64, '00b54039', '20008052'),
+                                (0x11C4C, '00040080', '42040080')]:
+              assert d[off:off+4] == bytes.fromhex(old)
+              d[off:off+4] = bytes.fromhex(new)
           open(f, 'wb').write(d)
           EOF
-          
+
       - name: Compilar
         run: python3 build_uefi.py -d fog -r DEBUG
         working-directory: Mu-Silicium

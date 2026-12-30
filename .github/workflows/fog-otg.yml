@@ -1,0 +1,66 @@
+name: fog-otg
+
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Mono
+        run: sudo apt-get update && sudo apt-get install -y mono-complete ca-certificates-mono
+
+      - name: Clonar
+        run: git clone --recursive https://github.com/Project-Silicium/Mu-Silicium.git
+
+      - name: Usar mi DTB
+        run: cp fog.dtb Mu-Silicium/Resources/DTBs/fog.dtb
+
+      - name: Corregir memoria
+        run: |
+          python3 - <<'EOF'
+          import re
+          f = 'Mu-Silicium/Platforms/Xiaomi/fogPkg/Library/MemoryMapLib/MemoryMapLib.c'
+          s = open(f).read()
+          s = re.sub(r'("DXE Heap",\s+)0x60000000', r'\g<1>0x63900000', s)
+          model = re.search(r'^.*\{"PIL Reserved".*$', s, re.M).group(0)
+          zonas = [(0x45E00000,0x140000), (0x45FFF000,0x1000), (0x46200000,0x1E00000),
+                   (0x54F00000,0x1717000), (0x60000000,0x3900000)]
+          new = ''
+          for i,(a,n) in enumerate(zonas):
+              new += model.replace('"PIL Reserved"', f'"DTB Reserved {i}"').replace('0x4AB00000', f'0x{a:08X}').replace('0x0A400000', f'0x{n:08X}') + '\n'
+          s = s.replace(model + '\n', model + '\n' + new, 1)
+          assert s.count('DTB Reserved') == 5 and '0x63900000' in s
+          open(f, 'w').write(s)
+          EOF
+
+      - name: Agregar driver OTG
+        run: |
+          p=Mu-Silicium/Platforms/Xiaomi/fogPkg
+          mkdir -p $p/FogOtgDxe
+          cp FogOtgDxe.c FogOtgDxe.inf $p/FogOtgDxe/
+          printf '\n  INF fogPkg/FogOtgDxe/FogOtgDxe.inf\n' >> $p/Include/DXE.inc
+          sed -i '0,/^\[Components.*/s//&\n  fogPkg\/FogOtgDxe\/FogOtgDxe.inf/' $p/fog.dsc
+          grep -n FogOtg $p/fog.dsc $p/Include/DXE.inc
+
+      - name: Dependencias
+        run: ./setup_env.sh -p apt
+        working-directory: Mu-Silicium
+
+      - name: Certificados
+        run: sudo update-ca-certificates -f
+
+      - name: Compilar
+        run: python3 build_uefi.py -d fog
+        working-directory: Mu-Silicium
+
+      - name: Subir resultado
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-fog-otg
+          path: |
+            Mu-Silicium/*.img
+            Mu-Silicium/Build/**/*.txt

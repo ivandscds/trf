@@ -1,0 +1,146 @@
+name: Build Fog UEFI + Adreno 610 Driver (720x1650)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-uefi:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Mono
+        run: sudo apt-get update && sudo apt-get install -y mono-complete ca-certificates-mono
+
+      - name: Clonar Mu-Silicium
+        run: git clone --recursive https://github.com
+
+      - name: Usar mi DTB
+        run: cp fog.dtb Mu-Silicium/Resources/DTBs/fog.dtb
+
+      - name: Corregir memoria (DTB + GPU 3D 0x05900000)
+        run: |
+          python3 - <<'EOF'
+          import re
+          f = 'Mu-Silicium/Platforms/Xiaomi/fogPkg/Library/MemoryMapLib/MemoryMapLib.c'
+          s = open(f).read()
+          s = re.sub(r'("DXE Heap",\s+)0x60000000', r'\g<1>0x63900000', s)
+          model = re.search(r'^.*\{"PIL Reserved".*$', s, re.M).group(0)
+          zonas = [(0x45E00000,0x140000), (0x45FFF000,0x1000), (0x46200000,0x1E00000),
+                   (0x54F00000,0x1717000), (0x60000000,0x3900000)]
+          new = ''
+          for i,(a,n) in enumerate(zonas):
+              new += model.replace('"PIL Reserved"', f'"DTB Reserved {i}"').replace('0x4AB00000', f'0x{a:08X}').replace('0x0A400000', f'0x{n:08X}') + '\n'
+          s = s.replace(model + '\n', model + '\n' + new, 1)
+
+          gpu_model = re.search(r'^.*\{"GPU_GMU_CX_BLK".*$', s, re.M).group(0)
+          gpu_3d = gpu_model.replace('"GPU_GMU_CX_BLK"', '"GPU_3D"').replace('0x0597D000', '0x05900000').replace('0x0000C000', '0x0007D000')
+          s = s.replace(gpu_model, gpu_3d + '\n' + gpu_model, 1)
+
+          assert s.count('DTB Reserved') == 5 and '0x63900000' in s and '"GPU_3D"' in s
+          open(f, 'w').write(s)
+          EOF
+
+      - name: Agregar driver OTG
+        run: |
+          p=Mu-Silicium/Platforms/Xiaomi/fogPkg
+          mkdir -p $p/FogOtgDxe
+          cp FogOtgDxe.c FogOtgDxe.inf $p/FogOtgDxe/
+          printf '\n  INF fogPkg/FogOtgDxe/FogOtgDxe.inf\n' >> $p/Include/DXE.inc
+          sed -i '0,/^\[Components.*/s//&\n  fogPkg\/FogOtgDxe\/FogOtgDxe.inf/' $p/fog.dsc
+
+      - name: Dependencias
+        run: ./setup_env.sh -p apt
+        working-directory: Mu-Silicium
+
+      - name: Certificados
+        run: sudo update-ca-certificates -f
+
+      - name: DSDT con USB Host y GPU0 (TPZG0610)
+        run: |
+          git clone --depth 1 https://github.com
+          cp topaz-woa/uefi/acpi/tapas-DSDT-xhci.aml Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/fog/DSDT.aml
+
+      - name: Compilar UEFI
+        run: python3 build_uefi.py -d fog
+        working-directory: Mu-Silicium
+
+      - name: Subir artefacto UEFI
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-fog-gpu
+          path: |
+            Mu-Silicium/*.img
+            Mu-Silicium/Build/**/*.txt
+
+  build-driver:
+    runs-on: windows-2022
+    steps:
+      - name: Clonar topaz-woa
+        run: git clone --depth 1 https://github.com .
+
+      - name: Adaptar TopazGpuW a 720x1650 (Redmi 10C)
+        shell: pwsh
+        run: |
+          $h = Get-Content drivers\TopazGpuW\tgpu.h -Raw
+          $h = $h -replace '#define TGPU_FB_WIDTH\s+1080', '#define TGPU_FB_WIDTH       720'
+          $h = $h -replace '#define TGPU_FB_HEIGHT\s+2400', '#define TGPU_FB_HEIGHT      1650'
+          Set-Content drivers\TopazGpuW\tgpu.h $h -NoNewline
+
+          $c = Get-Content drivers\TopazGpuW\disp.c -Raw
+          $c = $c -replace '#define H_ACTIVE\s+1080', '#define H_ACTIVE    720'
+          $c = $c -replace '#define V_ACTIVE\s+2400', '#define V_ACTIVE    1650'
+          $c = $c -replace '\(1080 \+', '(720 +'
+          $c = $c -replace '\(2400 \+', '(1650 +'
+          $c = $c -replace 'const ULONG hActive = 1080,', 'const ULONG hActive = 720,'
+          $c = $c -replace 'const ULONG vActive = 2400,', 'const ULONG vActive = 1650,'
+          Set-Content drivers\TopazGpuW\disp.c $c -NoNewline
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Compilar TopazGpuW (ARM64 Release)
+        run: |
+          msbuild drivers\TopazGpuW\TopazGpuW.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:ApiValidator_Enable=false /m /v:minimal
+          if ($LASTEXITCODE) { throw "TopazGpuW build failed" }
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+
+      - name: Compilar herramientas de prueba (tgputest / d3dtest)
+        shell: pwsh
+        run: |
+          $inc = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0"
+          New-Item -ItemType Directory -Force out\tgputest | Out-Null
+          cl /nologo /O2 /W3 /I "$inc\km" tools\gputest\tgputest.c /Fe:out\tgputest\tgputest.exe gdi32.lib
+          cl /nologo /O2 /W3 /EHsc tools\gputest\d3dtest.cpp /Fe:out\tgputest\d3dtest.exe d3d11.lib dxgi.lib d3dcompiler.lib
+
+      - name: Empaquetar y firmar (Test-Signing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $kits = "C:\Program Files (x86)\Windows Kits\10"
+          $ver  = "10.0.26100.0"
+          $bin  = "$kits\bin\$ver"
+          $inf2cat = Get-ChildItem "$kits\bin" -Recurse -Filter Inf2Cat.exe | Select-Object -First 1
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=fog-woa test signing" -CertStoreLocation Cert:\CurrentUser\My -NotBefore (Get-Date "2015-01-01") -NotAfter (Get-Date "2045-01-01")
+
+          $out = "out\TopazGpuW"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "drivers\TopazGpuW\ARM64\Release\TopazGpuW.sys" $out
+          Copy-Item "drivers\TopazGpuW\TopazGpuW.inf" $out
+          Copy-Item "tools\deploy\install-manual.cmd" $out
+
+          & "$bin\x64\stampinf.exe" -f "$out\TopazGpuW.inf" -d "*" -a "arm64" -v "0.1.${{ github.run_number }}.0" -k "1.15"
+          & $inf2cat.FullName /driver:"$((Resolve-Path $out).Path)" /os:10_NI_ARM64 /uselocaltime
+
+          Export-Certificate -Cert $cert -FilePath "$out\fog-woa-test.cer" | Out-Null
+          & "$bin\x64\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint /s My "$out\TopazGpuW.sys" "$out\TopazGpuW.cat"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FogGpuW-arm64
+          path: |
+            out/TopazGpuW
+            out/tgputest

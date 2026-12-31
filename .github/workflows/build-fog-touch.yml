@@ -90,8 +90,7 @@ jobs:
               MmioWrite32(&Bus->Se, 0x274, 0); /* SE_SPI_DEMUX_SEL = CS0 */
               MmioWrite32(&Bus->Se, 0x27C, 1); /* SE_SPI_DEMUX_OUTPUT_INV */
               MmioWrite32(&Bus->Se, 0x28C, 0); /* SE_SPI_PRE_POST_CMD_DLY */
-              MmioWrite32(&Bus->Se, 0x290, 0); /* SE_SPI_WORD_LEN = 8 bits (val 0 -> 8-4=4? No: 8-4=4 en GENI_SPI) */
-              MmioWrite32(&Bus->Se, 0x290, 4); /* 8 bits por palabra */
+              MmioWrite32(&Bus->Se, 0x290, (4u << 5)); /* 8 bits por palabra: (8 - 4) << 5 */
               MmioWrite32(&Bus->Se, SE_GENI_CLK_SEL, 0);
               MmioWrite32(&Bus->Se, GENI_SER_M_CLK_CFG, (4u << 4) | 1u);
               return STATUS_SUCCESS;
@@ -99,16 +98,16 @@ jobs:
 
           NTSTATUS GeniSpiXfer(PGENI_I2C Bus, PTLMM_PIN Cs, const UCHAR *Tx, UCHAR *Rx, ULONG Len)
           {
-              ULONG txDone = 0, rxDone = 0, i, st = 0;
+              ULONG txDone = 0, rxDone = 0, i, st = 0, spins = 0;
               TlmmSetOutput(Cs, FALSE);
               KeStallExecutionProcessor(2);
 
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-              MmioWrite32(&Bus->Se, SE_I2C_TX_TRANS_LEN, Len); /* 0x26C = SE_SPI_TX_TRANS_LEN */
-              MmioWrite32(&Bus->Se, SE_I2C_RX_TRANS_LEN, Len); /* 0x270 = SE_SPI_RX_TRANS_LEN */
-              MmioWrite32(&Bus->Se, SE_GENI_M_CMD0, (3u << M_OPCODE_SHIFT)); /* SPI_FULL_DUPLEX = 3 */
+              MmioWrite32(&Bus->Se, SE_I2C_TX_TRANS_LEN, Len);
+              MmioWrite32(&Bus->Se, SE_I2C_RX_TRANS_LEN, Len);
+              MmioWrite32(&Bus->Se, SE_GENI_M_CMD0, (3u << M_OPCODE_SHIFT));
 
-              while (txDone < Len || rxDone < Len) {
+              while ((txDone < Len || rxDone < Len) && spins++ < 5000) {
                   if (txDone < Len && (MmioRead32(&Bus->Se, SE_GENI_TX_FIFO_STATUS) & TX_FIFO_WC_MASK) < Bus->TxDepth) {
                       ULONG word = 0, n = min(4u, Len - txDone);
                       if (Tx != NULL) RtlCopyMemory(&word, Tx + txDone, n);
@@ -126,15 +125,21 @@ jobs:
                   }
                   st = MmioRead32(&Bus->Se, SE_GENI_M_IRQ_STATUS);
                   if (st & (M_CMD_DONE_EN | M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN)) break;
+                  KeStallExecutionProcessor(1);
               }
-              for (i = 0; i < 10000 && (st & M_CMD_DONE_EN) == 0; i++) {
+              for (i = 0; i < 2000 && (st & M_CMD_DONE_EN) == 0; i++) {
                   st = MmioRead32(&Bus->Se, SE_GENI_M_IRQ_STATUS);
                   KeStallExecutionProcessor(1);
               }
+              Bus->LastIrqStatus = st;
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, st);
               KeStallExecutionProcessor(2);
               TlmmSetOutput(Cs, TRUE);
-              return (st & M_CMD_DONE_EN) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+              if ((st & M_CMD_DONE_EN) == 0) {
+                  LogPrint("GENI SPI timeout: irq=%08x tx=%u/%u rx=%u/%u spins=%u\n", st, txDone, Len, rxDone, Len, spins);
+                  return STATUS_IO_TIMEOUT;
+              }
+              return STATUS_SUCCESS;
           }
           '@
           Add-Content drivers\TopazTouch\hwio.c $hwioAdd -NoNewline

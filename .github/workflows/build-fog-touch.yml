@@ -119,14 +119,11 @@ jobs:
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinScl, TLMM_TILE_WEST, TS_PIN_I2C_SCL);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinIrq, TLMM_TILE_WEST, TS_PIN_IRQ);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinReset, TLMM_TILE_WEST, TS_PIN_RESET);
-              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinAvdd, TLMM_TILE_EAST, TS_PIN_AVDD);
               if (!NT_SUCCESS(status)) return status;
 
               TlmmConfig(&Ctx->PinSda, TS_PIN_I2C_FUNC, TLMM_PULL_NONE, 2, FALSE);
               TlmmConfig(&Ctx->PinScl, TS_PIN_I2C_FUNC, TLMM_PULL_NONE, 2, FALSE);
               TlmmConfig(&Ctx->PinIrq, 0, TLMM_PULL_UP, 8, FALSE);
-              TlmmSetOutput(&Ctx->PinAvdd, TRUE);
-              TlmmConfig(&Ctx->PinAvdd, 0, TLMM_PULL_UP, 8, TRUE);
 
               GccEnableQup0Se2();
               status = GeniI2cInit(&Ctx->Bus, QUP0_SE2_BASE);

@@ -1,0 +1,300 @@
+name: Build FogTouch (Novatek NVT-ts 720x1650)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-touch:
+    runs-on: windows-2022
+    steps:
+      - name: Descargar topaz-woa
+        uses: actions/checkout@v4
+        with:
+          repository: MakrSas/topaz-woa
+
+      - name: Adaptar TopazTouch a Novatek 0x62 (Redmi 10C)
+        shell: pwsh
+        run: |
+          $hw = Get-Content drivers\TopazTouch\hw.h -Raw
+          $hw = $hw -replace '#define TS_I2C_ADDR\s+0x38', '#define TS_I2C_ADDR              0x62'
+          $hw = $hw -replace '#define TS_PIN_RESET\s+86', '#define TS_PIN_RESET             71'
+          $hw = $hw -replace '#define TS_DISPLAY_X\s+1080', '#define TS_DISPLAY_X             720'
+          $hw = $hw -replace '#define TS_DISPLAY_Y\s+2400', '#define TS_DISPLAY_Y             1650'
+          $hw = $hw -replace '#define TS_RAW_MAX_X\s+1349', '#define TS_RAW_MAX_X             720'
+          $hw = $hw -replace '#define TS_RAW_MAX_Y\s+2999', '#define TS_RAW_MAX_Y             1650'
+          Set-Content drivers\TopazTouch\hw.h $hw -NoNewline
+
+          $touch = @'
+          #include "driver.h"
+
+          #define REPORTID_TOUCH  0x01
+          #define REPORTID_MAXCNT 0x02
+          #define LE16(v) (UCHAR)((v) & 0xFF), (UCHAR)(((v) >> 8) & 0xFF)
+          #define PHYS_X 690
+          #define PHYS_Y 1535
+          #define NVT_DATA_LEN 65
+
+          #define FINGER_COLLECTION(maxx, maxy) \
+              0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, \
+              0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, \
+              0x95, 0x07, 0x81, 0x03, \
+              0x09, 0x51, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, \
+              0x05, 0x01, 0x75, 0x10, 0x55, 0x0E, 0x65, 0x11, 0x35, 0x00, \
+              0x26, LE16(maxx), 0x46, LE16(PHYS_X), 0x09, 0x30, 0x81, 0x02, \
+              0x26, LE16(maxy), 0x46, LE16(PHYS_Y), 0x09, 0x31, 0x81, 0x02, \
+              0x55, 0x00, 0x65, 0x00, 0x45, 0x00, 0xC0
+
+          static const UCHAR g_ReportDescriptor[] = {
+              0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, REPORTID_TOUCH,
+              FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y), FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y),
+              FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y), FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y),
+              FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y), FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y),
+              FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y), FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y),
+              FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y), FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y),
+              0x05, 0x0D, 0x55, 0x0C, 0x66, 0x01, 0x10,
+              0x47, 0xFF, 0xFF, 0x00, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00,
+              0x75, 0x10, 0x95, 0x01, 0x09, 0x56, 0x81, 0x02,
+              0x55, 0x00, 0x65, 0x00, 0x45, 0x00,
+              0x09, 0x54, 0x15, 0x00, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+              0x85, REPORTID_MAXCNT,
+              0x09, 0x55, 0x25, TS_MAX_CONTACTS, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02,
+              0xC0
+          };
+          #pragma pack(push, 1)
+          typedef struct _TOUCH_FINGER { UCHAR Tip; UCHAR Id; USHORT X; USHORT Y; } TOUCH_FINGER;
+          typedef struct _TOUCH_REPORT { UCHAR ReportId; TOUCH_FINGER Finger[TS_MAX_CONTACTS]; USHORT ScanTime; UCHAR Count; } TOUCH_REPORT;
+          #pragma pack(pop)
+
+          static VOID EvtVhfGetFeature(PVOID ClientContext, VHFOPERATIONHANDLE Op, PVOID OpContext, PHID_XFER_PACKET Packet)
+          {
+              NTSTATUS status = STATUS_INVALID_PARAMETER;
+              UNREFERENCED_PARAMETER(ClientContext); UNREFERENCED_PARAMETER(OpContext);
+              if (Packet->reportId == REPORTID_MAXCNT && Packet->reportBufferLen >= 2) {
+                  Packet->reportBuffer[0] = REPORTID_MAXCNT;
+                  Packet->reportBuffer[1] = TS_MAX_CONTACTS;
+                  status = STATUS_SUCCESS;
+              }
+              VhfAsyncOperationComplete(Op, status);
+          }
+
+          NTSTATUS TouchVhfCreate(PDEVICE_CONTEXT Ctx)
+          {
+              VHF_CONFIG cfg;
+              NTSTATUS status;
+              VHF_CONFIG_INIT(&cfg, WdfDeviceWdmGetDeviceObject(Ctx->Device), (USHORT)sizeof(g_ReportDescriptor), (PUCHAR)g_ReportDescriptor);
+              cfg.VhfClientContext = Ctx;
+              cfg.VendorID = 0x0603;
+              cfg.ProductID = 0x6225;
+              cfg.VersionNumber = 0x0001;
+              cfg.EvtVhfAsyncOperationGetFeature = EvtVhfGetFeature;
+              status = VhfCreate(&cfg, &Ctx->Vhf);
+              if (!NT_SUCCESS(status)) return status;
+              status = VhfStart(Ctx->Vhf);
+              Ctx->VhfStarted = NT_SUCCESS(status);
+              return status;
+          }
+
+          VOID TouchVhfDelete(PDEVICE_CONTEXT Ctx)
+          {
+              if (Ctx->Vhf != NULL) { VhfDelete(Ctx->Vhf, TRUE); Ctx->Vhf = NULL; Ctx->VhfStarted = FALSE; }
+          }
+
+          static VOID SleepMs(ULONG Ms)
+          {
+              LARGE_INTEGER t; t.QuadPart = -10000LL * Ms; KeDelayExecutionThread(KernelMode, FALSE, &t);
+          }
+
+          static NTSTATUS NvtSetPage(PGENI_I2C Bus, ULONG PageAddr)
+          {
+              UCHAR cmd[3] = { 0xFF, (UCHAR)((PageAddr >> 16) & 0xFF), (UCHAR)((PageAddr >> 8) & 0xFF) };
+              return GeniI2cWrite(Bus, TS_I2C_ADDR, cmd, 3, TRUE);
+          }
+
+          NTSTATUS TouchHwInit(PDEVICE_CONTEXT Ctx)
+          {
+              NTSTATUS status;
+              UCHAR buf[8] = {0};
+
+              status = TlmmPinMap(&Ctx->PinSda, TLMM_TILE_WEST, TS_PIN_I2C_SDA);
+              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinScl, TLMM_TILE_WEST, TS_PIN_I2C_SCL);
+              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinIrq, TLMM_TILE_WEST, TS_PIN_IRQ);
+              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinReset, TLMM_TILE_WEST, TS_PIN_RESET);
+              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinAvdd, TLMM_TILE_EAST, TS_PIN_AVDD);
+              if (!NT_SUCCESS(status)) return status;
+
+              TlmmConfig(&Ctx->PinSda, TS_PIN_I2C_FUNC, TLMM_PULL_NONE, 2, FALSE);
+              TlmmConfig(&Ctx->PinScl, TS_PIN_I2C_FUNC, TLMM_PULL_NONE, 2, FALSE);
+              TlmmConfig(&Ctx->PinIrq, 0, TLMM_PULL_UP, 8, FALSE);
+              TlmmSetOutput(&Ctx->PinAvdd, TRUE);
+              TlmmConfig(&Ctx->PinAvdd, 0, TLMM_PULL_UP, 8, TRUE);
+
+              GccEnableQup0Se2();
+              status = GeniI2cInit(&Ctx->Bus, QUP0_SE2_BASE);
+              if (!NT_SUCCESS(status)) return status;
+
+              status = NvtSetPage(&Ctx->Bus, 0x11E00);
+              LogPrint("NVT probe no-reset (0x62): %08x\n", status);
+              if (!NT_SUCCESS(status)) {
+                  TlmmSetOutput(&Ctx->PinReset, FALSE);
+                  TlmmConfig(&Ctx->PinReset, 0, TLMM_PULL_UP, 8, TRUE);
+                  SleepMs(20);
+                  TlmmSetOutput(&Ctx->PinReset, TRUE);
+                  SleepMs(250);
+                  status = NvtSetPage(&Ctx->Bus, 0x11E00);
+                  LogPrint("NVT probe after reset (0x62): %08x\n", status);
+              }
+              if (NT_SUCCESS(status)) {
+                  GeniI2cReadReg(&Ctx->Bus, TS_I2C_ADDR, 0x00, buf, 8);
+                  LogPrint("NVT head: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                           buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+              }
+              Ctx->HwReady = TRUE;
+              return STATUS_SUCCESS;
+          }
+          VOID TouchHwDeinit(PDEVICE_CONTEXT Ctx)
+          {
+              Ctx->HwReady = FALSE;
+              GeniI2cDeinit(&Ctx->Bus);
+              TlmmPinUnmap(&Ctx->PinSda); TlmmPinUnmap(&Ctx->PinScl);
+              TlmmPinUnmap(&Ctx->PinIrq); TlmmPinUnmap(&Ctx->PinReset); TlmmPinUnmap(&Ctx->PinAvdd);
+          }
+
+          static VOID TouchProcess(PDEVICE_CONTEXT Ctx, const UCHAR *Buf, ULONGLONG ReadTime)
+          {
+              TOUCH_REPORT rpt;
+              HID_XFER_PACKET pkt;
+              ULONG i, n = 0;
+              USHORT mask = 0;
+
+              RtlZeroMemory(&rpt, sizeof(rpt));
+              rpt.ReportId = REPORTID_TOUCH;
+
+              for (i = 0; i < TS_MAX_CONTACTS; i++) {
+                  const UCHAR *p = Buf + 1 + 6 * i;
+                  UCHAR id = (p[0] >> 3);
+                  UCHAR st = p[0] & 0x07;
+                  BOOLEAN down;
+                  ULONG x, y;
+
+                  if (id == 0 || id > TS_MAX_CONTACTS || st == 0 || p[0] == 0xFF) continue;
+                  id -= 1;
+                  down = (st == 1 || st == 2);
+                  x = ((ULONG)p[1] << 4) | (p[3] >> 4);
+                  y = ((ULONG)p[2] << 4) | (p[3] & 0x0F);
+
+                  if (!down && !(Ctx->ActiveMask & (1u << id))) continue;
+                  rpt.Finger[n].Tip = down ? 1 : 0;
+                  rpt.Finger[n].Id = id;
+                  rpt.Finger[n].X = (USHORT)min(x, (ULONG)TS_DISPLAY_X);
+                  rpt.Finger[n].Y = (USHORT)min(y, (ULONG)TS_DISPLAY_Y);
+                  Ctx->LastX[id] = rpt.Finger[n].X;
+                  Ctx->LastY[id] = rpt.Finger[n].Y;
+                  if (down) mask |= (USHORT)(1u << id);
+                  n++;
+              }
+              for (i = 0; i < TS_MAX_CONTACTS && n < TS_MAX_CONTACTS; i++) {
+                  BOOLEAN inReport = FALSE;
+                  ULONG j;
+                  if (!(Ctx->ActiveMask & (1u << i)) || (mask & (1u << i))) continue;
+                  for (j = 0; j < n; j++) inReport |= (rpt.Finger[j].Id == i);
+                  if (!inReport) {
+                      rpt.Finger[n].Tip = 0; rpt.Finger[n].Id = (UCHAR)i;
+                      rpt.Finger[n].X = Ctx->LastX[i]; rpt.Finger[n].Y = Ctx->LastY[i];
+                      n++;
+                  }
+              }
+              Ctx->ActiveMask = mask;
+              rpt.Count = (UCHAR)n;
+              rpt.ScanTime = (USHORT)(ReadTime / 1000);
+              if (n == 0 || !Ctx->VhfStarted) return;
+              pkt.reportBuffer = (PUCHAR)&rpt; pkt.reportBufferLen = sizeof(rpt); pkt.reportId = REPORTID_TOUCH;
+              VhfReadReportSubmit(Ctx->Vhf, &pkt);
+          }
+
+          static KSTART_ROUTINE TouchThread;
+          static VOID TouchThread(PVOID Context)
+          {
+              PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Context;
+              UCHAR buf[NVT_DATA_LEN];
+              LARGE_INTEGER period;
+              ULONG polls = 0, errors = 0;
+              BOOLEAN wasTouching = FALSE;
+
+              period.QuadPart = -10000LL * 5;
+              ExSetTimerResolution(10000, TRUE);
+              LogPrint("NVT thread started\n");
+
+              while (KeWaitForSingleObject(&Ctx->StopEvent, Executive, KernelMode, FALSE, &period) == STATUS_TIMEOUT) {
+                  BOOLEAN irqLow = !TlmmGetInput(&Ctx->PinIrq);
+                  ULONGLONG readTime;
+                  NTSTATUS status;
+
+                  polls++;
+                  if (!irqLow && !wasTouching && (polls % 20) != 0) continue;
+
+                  readTime = KeQueryInterruptTime();
+                  status = GeniI2cReadReg(&Ctx->Bus, TS_I2C_ADDR, 0x00, buf, sizeof(buf));
+                  if (!NT_SUCCESS(status)) {
+                      if (errors++ < 20) LogPrint("NVT read error %08x\n", status);
+                      continue;
+                  }
+                  TouchProcess(Ctx, buf, readTime);
+                  wasTouching = (Ctx->ActiveMask != 0);
+              }
+              ExSetTimerResolution(0, FALSE);
+              PsTerminateSystemThread(STATUS_SUCCESS);
+          }
+
+          NTSTATUS TouchThreadStart(PDEVICE_CONTEXT Ctx)
+          {
+              NTSTATUS status;
+              KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
+              status = PsCreateSystemThread(&Ctx->ThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL, TouchThread, Ctx);
+              if (!NT_SUCCESS(status)) return status;
+              status = ObReferenceObjectByHandle(Ctx->ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&Ctx->Thread, NULL);
+              ZwClose(Ctx->ThreadHandle); Ctx->ThreadHandle = NULL;
+              return status;
+          }
+
+          VOID TouchThreadStop(PDEVICE_CONTEXT Ctx)
+          {
+              if (Ctx->Thread != NULL) {
+                  KeSetEvent(&Ctx->StopEvent, IO_NO_INCREMENT, FALSE);
+                  KeWaitForSingleObject(Ctx->Thread, Executive, KernelMode, FALSE, NULL);
+                  ObDereferenceObject(Ctx->Thread); Ctx->Thread = NULL;
+              }
+          }
+          '@
+          Set-Content drivers\TopazTouch\touch.c $touch -NoNewline
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Compilar TopazTouch (ARM64 Release)
+        run: |
+          msbuild drivers\TopazTouch\TopazTouch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:ApiValidator_Enable=false /m /v:minimal
+          if ($LASTEXITCODE) { throw "TopazTouch build failed" }
+
+      - name: Empaquetar y firmar (Test-Signing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $kits = "C:\Program Files (x86)\Windows Kits\10"
+          $ver  = "10.0.26100.0"
+          $bin  = "$kits\bin\$ver"
+          $inf2cat = Get-ChildItem "$kits\bin" -Recurse -Filter Inf2Cat.exe | Select-Object -First 1
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=fog-touch test signing" -CertStoreLocation Cert:\CurrentUser\My -NotBefore (Get-Date "2015-01-01") -NotAfter (Get-Date "2045-01-01")
+
+          $out = "out\TopazTouch"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "drivers\TopazTouch\ARM64\Release\TopazTouch.sys" $out
+          Copy-Item "drivers\TopazTouch\TopazTouch.inf" $out
+          Export-Certificate -Cert $cert -FilePath "$out\fog-touch-test.cer" | Out-Null
+
+          & "$bin\x64\stampinf.exe" -f "$out\TopazTouch.inf" -d "*" -a "arm64" -v "0.1.${{ github.run_number }}.0" -k "1.15"
+          & $inf2cat.FullName /driver:"$((Resolve-Path $out).Path)" /os:10_NI_ARM64 /uselocaltime
+          & "$bin\x64\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint /s My "$out\TopazTouch.sys" "$out\TopazTouch.cat"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FogTouch-arm64
+          path: out/TopazTouch

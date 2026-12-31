@@ -1,10 +1,10 @@
-name: Build FogTouch (Novatek NVT-ts 720x1650)
+name: Build FogTouch SPI (Novatek NVT-ts 720x1650)
 
 on:
   workflow_dispatch:
 
 jobs:
-  build-touch:
+  build-touch-spi:
     runs-on: windows-2022
     steps:
       - name: Descargar topaz-woa
@@ -12,18 +12,132 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Adaptar TopazTouch a Novatek (Redmi 10C)
+      - name: Adaptar TopazTouch a Novatek SPI QUP0_SE0 (Redmi 10C)
         shell: pwsh
         run: |
           $hw = Get-Content drivers\TopazTouch\hw.h -Raw
-          $hw = $hw -replace '#define TS_I2C_ADDR\s+0x38', '#define TS_I2C_ADDR              0x62'
           $hw = $hw -replace '#define TS_PIN_RESET\s+86', '#define TS_PIN_RESET             71'
           $hw = $hw -replace '#define TS_DISPLAY_X\s+1080', '#define TS_DISPLAY_X             720'
           $hw = $hw -replace '#define TS_DISPLAY_Y\s+2400', '#define TS_DISPLAY_Y             1650'
           $hw = $hw -replace '#define TS_RAW_MAX_X\s+1349', '#define TS_RAW_MAX_X             720'
           $hw = $hw -replace '#define TS_RAW_MAX_Y\s+2999', '#define TS_RAW_MAX_Y             1650'
+          $hw += "`r`n#define QUP0_SE0_BASE 0x04A80000ULL`r`n#define GENI_PROTO_SPI 1`r`n#define GCC_QUP0_S0_BIT 10`r`n#define GCC_QUP0_S0_CBCR 0x1F144`r`n#define GCC_QUP0_S0_RCG_CMD 0x1F148`r`n"
           Set-Content drivers\TopazTouch\hw.h $hw -NoNewline
 
+          $drvH = Get-Content drivers\TopazTouch\driver.h -Raw
+          $drvH = $drvH -replace 'TLMM_PIN\s+PinSda, PinScl, PinIrq, PinReset, PinAvdd;', 'TLMM_PIN PinSda, PinScl, PinIrq, PinReset, PinAvdd, PinMiso, PinMosi, PinClk, PinCs;'
+          $drvH += "`r`nNTSTATUS GccEnableQup0Se0(VOID);`r`nNTSTATUS GeniSpiInit(PGENI_I2C Bus, ULONGLONG SeBase);`r`nNTSTATUS GeniSpiXfer(PGENI_I2C Bus, PTLMM_PIN Cs, const UCHAR *Tx, UCHAR *Rx, ULONG Len);`r`n"
+          Set-Content drivers\TopazTouch\driver.h $drvH -NoNewline
+
+          $hwioAdd = @'
+
+          NTSTATUS GccEnableQup0Se0(VOID)
+          {
+              MMIO_RANGE vote = {0}, qup = {0};
+              NTSTATUS status;
+              ULONG cbcr = 0, i;
+              status = MmioMap(&vote, GCC_BASE + (GCC_APCS_VOTE_REG & ~0xFFFu), 0x1000);
+              if (!NT_SUCCESS(status)) return status;
+              status = MmioMap(&qup, GCC_BASE + (GCC_QUP0_S0_CBCR & ~0xFFFu), 0x1000);
+              if (!NT_SUCCESS(status)) { MmioUnmap(&vote); return status; }
+              MmioWrite32(&vote, GCC_APCS_VOTE_REG & 0xFFF,
+                          MmioRead32(&vote, GCC_APCS_VOTE_REG & 0xFFF) |
+                          (1u << GCC_QUP0_M_AHB_BIT) | (1u << GCC_QUP0_S_AHB_BIT) |
+                          (1u << GCC_QUP0_CORE_BIT) | (1u << GCC_QUP0_CORE2X_BIT) |
+                          (1u << GCC_QUP0_S0_BIT));
+              status = GccRcgSetXo(&qup, GCC_QUP0_S0_RCG_CMD & 0xFFF);
+              for (i = 0; i < 1000; i++) {
+                  cbcr = MmioRead32(&qup, GCC_QUP0_S0_CBCR & 0xFFF);
+                  if ((cbcr & GCC_CBCR_CLK_OFF) == 0) break;
+                  KeStallExecutionProcessor(1);
+              }
+              LogPrint("GCC: qup0 s0 cbcr=%08x (%s)\n", cbcr, (cbcr & GCC_CBCR_CLK_OFF) ? "OFF" : "on");
+              MmioUnmap(&qup); MmioUnmap(&vote);
+              return (cbcr & GCC_CBCR_CLK_OFF) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+          }
+
+          NTSTATUS GeniSpiInit(PGENI_I2C Bus, ULONGLONG SeBase)
+          {
+              NTSTATUS status;
+              ULONG v;
+              status = MmioMap(&Bus->Se, SeBase, GENI_SE_SIZE);
+              if (!NT_SUCCESS(status)) return status;
+              Bus->Proto = (MmioRead32(&Bus->Se, GENI_FW_REVISION_RO) >> 8) & 0xFF;
+              Bus->TxDepth = (MmioRead32(&Bus->Se, SE_HW_PARAM_0) >> 16) & 0x3F;
+              LogPrint("GENI SPI %llx: fw_rev=%08x proto=%u tx_depth=%u status=%08x\n",
+                       SeBase, MmioRead32(&Bus->Se, GENI_FW_REVISION_RO), Bus->Proto, Bus->TxDepth,
+                       MmioRead32(&Bus->Se, SE_GENI_STATUS));
+              if (Bus->Proto != GENI_PROTO_SPI) return STATUS_DEVICE_CONFIGURATION_ERROR;
+              if (Bus->TxDepth == 0) Bus->TxDepth = 16;
+
+              GeniIrqClear(Bus);
+              MmioWrite32(&Bus->Se, GENI_CGC_CTRL, MmioRead32(&Bus->Se, GENI_CGC_CTRL) | 0x7F);
+              MmioWrite32(&Bus->Se, GENI_OUTPUT_CTRL, 0x7F);
+              MmioWrite32(&Bus->Se, GENI_FORCE_DEFAULT_REG, 1);
+              MmioWrite32(&Bus->Se, SE_IRQ_EN, MmioRead32(&Bus->Se, SE_IRQ_EN) | (1u << 2) | (1u << 3));
+              MmioWrite32(&Bus->Se, SE_GENI_DMA_MODE_EN, MmioRead32(&Bus->Se, SE_GENI_DMA_MODE_EN) & ~1u);
+              MmioWrite32(&Bus->Se, SE_GSI_EVENT_EN, 0);
+              MmioWrite32(&Bus->Se, SE_GENI_RX_WATERMARK_REG, Bus->TxDepth - 1);
+              MmioWrite32(&Bus->Se, SE_GENI_RX_RFR_WATERMARK_REG, Bus->TxDepth);
+              v = MmioRead32(&Bus->Se, SE_GENI_M_IRQ_EN);
+              v |= M_CMD_DONE_EN | M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN | M_CMD_ABORT_EN | M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN;
+              MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_EN, v);
+              GeniConfigPacking(Bus);
+
+              /* SPI Mode 0 (CPOL=0, CPHA=0), ~4.8 MHz desde 19.2 MHz XO (div=4) */
+              MmioWrite32(&Bus->Se, 0x25C, 0); /* SE_SPI_CPHA */
+              MmioWrite32(&Bus->Se, 0x268, 0); /* SE_SPI_CPOL */
+              MmioWrite32(&Bus->Se, 0x274, 0); /* SE_SPI_DEMUX_SEL = CS0 */
+              MmioWrite32(&Bus->Se, 0x27C, 1); /* SE_SPI_DEMUX_OUTPUT_INV */
+              MmioWrite32(&Bus->Se, 0x28C, 0); /* SE_SPI_PRE_POST_CMD_DLY */
+              MmioWrite32(&Bus->Se, 0x290, 0); /* SE_SPI_WORD_LEN = 8 bits (val 0 -> 8-4=4? No: 8-4=4 en GENI_SPI) */
+              MmioWrite32(&Bus->Se, 0x290, 4); /* 8 bits por palabra */
+              MmioWrite32(&Bus->Se, SE_GENI_CLK_SEL, 0);
+              MmioWrite32(&Bus->Se, GENI_SER_M_CLK_CFG, (4u << 4) | 1u);
+              return STATUS_SUCCESS;
+          }
+
+          NTSTATUS GeniSpiXfer(PGENI_I2C Bus, PTLMM_PIN Cs, const UCHAR *Tx, UCHAR *Rx, ULONG Len)
+          {
+              ULONG txDone = 0, rxDone = 0, i, st = 0;
+              TlmmSetOutput(Cs, FALSE);
+              KeStallExecutionProcessor(2);
+
+              MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+              MmioWrite32(&Bus->Se, SE_I2C_TX_TRANS_LEN, Len); /* 0x26C = SE_SPI_TX_TRANS_LEN */
+              MmioWrite32(&Bus->Se, SE_I2C_RX_TRANS_LEN, Len); /* 0x270 = SE_SPI_RX_TRANS_LEN */
+              MmioWrite32(&Bus->Se, SE_GENI_M_CMD0, (3u << M_OPCODE_SHIFT)); /* SPI_FULL_DUPLEX = 3 */
+
+              while (txDone < Len || rxDone < Len) {
+                  if (txDone < Len && (MmioRead32(&Bus->Se, SE_GENI_TX_FIFO_STATUS) & TX_FIFO_WC_MASK) < Bus->TxDepth) {
+                      ULONG word = 0, n = min(4u, Len - txDone);
+                      if (Tx != NULL) RtlCopyMemory(&word, Tx + txDone, n);
+                      MmioWrite32(&Bus->Se, SE_GENI_TX_FIFOn, word);
+                      txDone += n;
+                  }
+                  if (rxDone < Len) {
+                      ULONG words = MmioRead32(&Bus->Se, SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MASK;
+                      while (words-- && rxDone < Len) {
+                          ULONG word = MmioRead32(&Bus->Se, SE_GENI_RX_FIFOn);
+                          ULONG n = min(4u, Len - rxDone);
+                          if (Rx != NULL) RtlCopyMemory(Rx + rxDone, &word, n);
+                          rxDone += n;
+                      }
+                  }
+                  st = MmioRead32(&Bus->Se, SE_GENI_M_IRQ_STATUS);
+                  if (st & (M_CMD_DONE_EN | M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN)) break;
+              }
+              for (i = 0; i < 10000 && (st & M_CMD_DONE_EN) == 0; i++) {
+                  st = MmioRead32(&Bus->Se, SE_GENI_M_IRQ_STATUS);
+                  KeStallExecutionProcessor(1);
+              }
+              MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, st);
+              KeStallExecutionProcessor(2);
+              TlmmSetOutput(Cs, TRUE);
+              return (st & M_CMD_DONE_EN) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+          }
+          '@
+          Add-Content drivers\TopazTouch\hwio.c $hwioAdd -NoNewline
           $touch = @'
           #include "driver.h"
 
@@ -60,6 +174,7 @@ jobs:
               0x09, 0x55, 0x25, TS_MAX_CONTACTS, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02,
               0xC0
           };
+
           #pragma pack(push, 1)
           typedef struct _TOUCH_FINGER { UCHAR Tip; UCHAR Id; USHORT X; USHORT Y; } TOUCH_FINGER;
           typedef struct _TOUCH_REPORT { UCHAR ReportId; TOUCH_FINGER Finger[TS_MAX_CONTACTS]; USHORT ScanTime; UCHAR Count; } TOUCH_REPORT;
@@ -104,20 +219,36 @@ jobs:
               LARGE_INTEGER t; t.QuadPart = -10000LL * Ms; KeDelayExecutionThread(KernelMode, FALSE, &t);
           }
 
-          static UCHAR g_BootAddr = 0x01;
-
-          static NTSTATUS NvtWriteBoot(PGENI_I2C Bus, const UCHAR *Data, ULONG Len)
+          static NTSTATUS NvtSpiWrite(PDEVICE_CONTEXT Ctx, UCHAR Reg, const UCHAR *Data, ULONG Len)
           {
-              return GeniI2cWrite(Bus, g_BootAddr, Data, Len, TRUE);
+              UCHAR tx[40];
+              if (Len + 2 > sizeof(tx)) return STATUS_BUFFER_TOO_SMALL;
+              tx[0] = 0x00;
+              tx[1] = Reg;
+              if (Len > 0) RtlCopyMemory(tx + 2, Data, Len);
+              return GeniSpiXfer(&Ctx->Bus, &Ctx->PinCs, tx, NULL, Len + 2);
           }
 
-          static NTSTATUS NvtSetPage(PGENI_I2C Bus, ULONG PageAddr)
+          static NTSTATUS NvtSpiRead(PDEVICE_CONTEXT Ctx, UCHAR Reg, UCHAR *Out, ULONG Len)
           {
-              UCHAR cmd[3] = { 0xFF, (UCHAR)((PageAddr >> 16) & 0xFF), (UCHAR)((PageAddr >> 8) & 0xFF) };
-              return GeniI2cWrite(Bus, TS_I2C_ADDR, cmd, 3, TRUE);
+              UCHAR tx[80], rx[80];
+              NTSTATUS st;
+              if (Len + 2 > sizeof(tx)) return STATUS_BUFFER_TOO_SMALL;
+              RtlZeroMemory(tx, Len + 2);
+              tx[0] = (UCHAR)(0x80 | Reg);
+              tx[1] = 0x00;
+              st = GeniSpiXfer(&Ctx->Bus, &Ctx->PinCs, tx, rx, Len + 2);
+              if (NT_SUCCESS(st)) RtlCopyMemory(Out, rx + 2, Len);
+              return st;
           }
 
-          static NTSTATUS NvtLoadFirmware(PGENI_I2C Bus, PTLMM_PIN PinReset)
+          static NTSTATUS NvtSpiSetPage(PDEVICE_CONTEXT Ctx, ULONG PageAddr)
+          {
+              UCHAR p[2] = { (UCHAR)((PageAddr >> 16) & 0xFF), (UCHAR)((PageAddr >> 8) & 0xFF) };
+              return NvtSpiWrite(Ctx, 0xFF, p, 2);
+          }
+
+          static NTSTATUS NvtSpiLoadFirmware(PDEVICE_CONTEXT Ctx)
           {
               UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\topaz\\fw\\touch\\novatek_ts_fw.bin");
               OBJECT_ATTRIBUTES oa;
@@ -126,121 +257,93 @@ jobs:
               HANDLE h = NULL;
               PUCHAR fw = NULL;
               NTSTATUS st;
-              ULONG fwSize, codeLen, off, k;
-              UCHAR stopCmd[2] = { 0x00, 0xA5 };
-              UCHAR bootCmd[2] = { 0x00, 0x69 };
-              UCHAR cand[3] = { 0x01, 0x55, 0x60 };
+              ULONG fwSize, codeLen, off;
+              UCHAR stopVal = 0xA5, bootVal = 0x69;
 
               InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
               st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
                                 FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
-              if (!NT_SUCCESS(st)) {
-                  LogPrint("NVT fw open failed: %08x\n", st);
-                  return st;
-              }
+              if (!NT_SUCCESS(st)) { LogPrint("NVT SPI fw open failed: %08x\n", st); return st; }
               st = ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
-              if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart <= 0x20 || fsi.EndOfFile.QuadPart > 0x40000) {
-                  ZwClose(h);
-                  return STATUS_INVALID_IMAGE_FORMAT;
-              }
+              if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart <= 0x20 || fsi.EndOfFile.QuadPart > 0x40000) { ZwClose(h); return STATUS_INVALID_IMAGE_FORMAT; }
               fwSize = fsi.EndOfFile.LowPart;
               fw = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, fwSize, TOPAZ_POOL_TAG);
-              if (fw == NULL) {
-                  ZwClose(h);
-                  return STATUS_INSUFFICIENT_RESOURCES;
-              }
+              if (fw == NULL) { ZwClose(h); return STATUS_INSUFFICIENT_RESOURCES; }
               st = ZwReadFile(h, NULL, NULL, NULL, &iosb, fw, fwSize, NULL, NULL);
               ZwClose(h);
-              if (!NT_SUCCESS(st)) {
-                  ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
-                  return st;
-              }
+              if (!NT_SUCCESS(st)) { ExFreePoolWithTag(fw, TOPAZ_POOL_TAG); return st; }
 
-              TlmmSetOutput(PinReset, FALSE);
-              TlmmConfig(PinReset, 0, TLMM_PULL_UP, 8, TRUE);
+              TlmmSetOutput(&Ctx->PinReset, FALSE);
+              TlmmConfig(&Ctx->PinReset, 0, TLMM_PULL_UP, 8, TRUE);
               SleepMs(10);
-              TlmmSetOutput(PinReset, TRUE);
+              TlmmSetOutput(&Ctx->PinReset, TRUE);
               SleepMs(15);
 
-              st = STATUS_NO_SUCH_DEVICE;
-              for (k = 0; k < 3; k++) {
-                  g_BootAddr = cand[k];
-                  st = NvtWriteBoot(Bus, stopCmd, 2);
-                  LogPrint("NVT bootloader stop (0x%02x): %08x\n", g_BootAddr, st);
-                  if (NT_SUCCESS(st)) break;
-              }
-              if (!NT_SUCCESS(st)) {
-                  ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
-                  return st;
-              }
+              st = NvtSpiWrite(Ctx, 0x00, &stopVal, 1);
+              LogPrint("NVT SPI bootloader stop: %08x\n", st);
               SleepMs(5);
 
               codeLen = fwSize - 0x20;
               for (off = 0; off < codeLen; off += 32) {
                   ULONG sramAddr = 0x10000 + off;
                   ULONG chunk = min(32u, codeLen - off);
-                  UCHAR pageCmd[3] = { 0xFF, (UCHAR)((sramAddr >> 16) & 0xFF), (UCHAR)((sramAddr >> 8) & 0xFF) };
-                  UCHAR pkt[33];
-
                   if ((off & 0xFF) == 0) {
-                      st = NvtWriteBoot(Bus, pageCmd, 3);
+                      st = NvtSpiSetPage(Ctx, sramAddr);
                       if (!NT_SUCCESS(st)) break;
                   }
-                  pkt[0] = (UCHAR)(sramAddr & 0xFF);
-                  RtlCopyMemory(pkt + 1, fw + 0x20 + off, chunk);
-                  st = NvtWriteBoot(Bus, pkt, chunk + 1);
+                  st = NvtSpiWrite(Ctx, (UCHAR)(sramAddr & 0xFF), fw + 0x20 + off, chunk);
                   if (!NT_SUCCESS(st)) break;
               }
-              LogPrint("NVT fw upload (%u bytes) on 0x%02x: %08x\n", codeLen, g_BootAddr, st);
+              LogPrint("NVT SPI fw upload (%u bytes): %08x\n", codeLen, st);
               ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
               if (!NT_SUCCESS(st)) return st;
 
-              st = NvtWriteBoot(Bus, bootCmd, 2);
-              LogPrint("NVT boot cmd (0x%02x): %08x\n", g_BootAddr, st);
+              st = NvtSpiWrite(Ctx, 0x00, &bootVal, 1);
+              LogPrint("NVT SPI boot cmd: %08x\n", st);
               SleepMs(60);
               return st;
           }
-
           NTSTATUS TouchHwInit(PDEVICE_CONTEXT Ctx)
           {
               NTSTATUS status;
               UCHAR buf[8] = {0};
 
-              status = TlmmPinMap(&Ctx->PinSda, TLMM_TILE_WEST, TS_PIN_I2C_SDA);
-              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinScl, TLMM_TILE_WEST, TS_PIN_I2C_SCL);
+              status = TlmmPinMap(&Ctx->PinMiso, TLMM_TILE_WEST, 0);
+              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinMosi, TLMM_TILE_WEST, 1);
+              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinClk, TLMM_TILE_WEST, 2);
+              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinCs, TLMM_TILE_WEST, 3);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinIrq, TLMM_TILE_WEST, TS_PIN_IRQ);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinReset, TLMM_TILE_WEST, TS_PIN_RESET);
               if (!NT_SUCCESS(status)) return status;
 
-              TlmmConfig(&Ctx->PinSda, TS_PIN_I2C_FUNC, TLMM_PULL_NONE, 2, FALSE);
-              TlmmConfig(&Ctx->PinScl, TS_PIN_I2C_FUNC, TLMM_PULL_NONE, 2, FALSE);
+              TlmmConfig(&Ctx->PinMiso, 1, TLMM_PULL_NONE, 4, FALSE);
+              TlmmConfig(&Ctx->PinMosi, 1, TLMM_PULL_NONE, 4, FALSE);
+              TlmmConfig(&Ctx->PinClk, 1, TLMM_PULL_NONE, 4, FALSE);
+              TlmmSetOutput(&Ctx->PinCs, TRUE);
+              TlmmConfig(&Ctx->PinCs, 0, TLMM_PULL_UP, 4, TRUE);
               TlmmConfig(&Ctx->PinIrq, 0, TLMM_PULL_UP, 8, FALSE);
 
-              GccEnableQup0Se2();
-              status = GeniI2cInit(&Ctx->Bus, QUP0_SE2_BASE);
+              GccEnableQup0Se0();
+              status = GeniSpiInit(&Ctx->Bus, QUP0_SE0_BASE);
               if (!NT_SUCCESS(status)) return status;
 
-              status = NvtSetPage(&Ctx->Bus, 0x11E00);
-              LogPrint("NVT probe no-reset (0x62): %08x\n", status);
-              if (!NT_SUCCESS(status)) {
-                  NvtLoadFirmware(&Ctx->Bus, &Ctx->PinReset);
-                  status = NvtSetPage(&Ctx->Bus, 0x11E00);
-                  LogPrint("NVT probe after fw load (0x62): %08x\n", status);
-              }
-              if (NT_SUCCESS(status)) {
-                  GeniI2cReadReg(&Ctx->Bus, TS_I2C_ADDR, 0x00, buf, 8);
-                  LogPrint("NVT head: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                           buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
-              }
+              NvtSpiLoadFirmware(Ctx);
+              NvtSpiSetPage(Ctx, 0x11E00);
+              status = NvtSpiRead(Ctx, 0x00, buf, 8);
+              LogPrint("NVT SPI head (%08x): %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                       status, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+
               Ctx->HwReady = TRUE;
               return STATUS_SUCCESS;
           }
+
           VOID TouchHwDeinit(PDEVICE_CONTEXT Ctx)
           {
               Ctx->HwReady = FALSE;
               GeniI2cDeinit(&Ctx->Bus);
-              TlmmPinUnmap(&Ctx->PinSda); TlmmPinUnmap(&Ctx->PinScl);
-              TlmmPinUnmap(&Ctx->PinIrq); TlmmPinUnmap(&Ctx->PinReset); TlmmPinUnmap(&Ctx->PinAvdd);
+              TlmmPinUnmap(&Ctx->PinMiso); TlmmPinUnmap(&Ctx->PinMosi);
+              TlmmPinUnmap(&Ctx->PinClk); TlmmPinUnmap(&Ctx->PinCs);
+              TlmmPinUnmap(&Ctx->PinIrq); TlmmPinUnmap(&Ctx->PinReset);
           }
 
           static VOID TouchProcess(PDEVICE_CONTEXT Ctx, const UCHAR *Buf, ULONGLONG ReadTime)
@@ -306,7 +409,7 @@ jobs:
 
               period.QuadPart = -10000LL * 5;
               ExSetTimerResolution(10000, TRUE);
-              LogPrint("NVT thread started\n");
+              LogPrint("NVT SPI thread started\n");
 
               while (KeWaitForSingleObject(&Ctx->StopEvent, Executive, KernelMode, FALSE, &period) == STATUS_TIMEOUT) {
                   BOOLEAN irqLow = !TlmmGetInput(&Ctx->PinIrq);
@@ -317,9 +420,9 @@ jobs:
                   if (!irqLow && !wasTouching && (polls % 20) != 0) continue;
 
                   readTime = KeQueryInterruptTime();
-                  status = GeniI2cReadReg(&Ctx->Bus, TS_I2C_ADDR, 0x00, buf, sizeof(buf));
+                  status = NvtSpiRead(Ctx, 0x00, buf, sizeof(buf));
                   if (!NT_SUCCESS(status)) {
-                      if (errors++ < 20) LogPrint("NVT read error %08x\n", status);
+                      if (errors++ < 20) LogPrint("NVT SPI read error %08x\n", status);
                       continue;
                   }
                   TouchProcess(Ctx, buf, readTime);
@@ -353,7 +456,7 @@ jobs:
 
       - uses: microsoft/setup-msbuild@v2
 
-      - name: Compilar TopazTouch (ARM64 Release)
+      - name: Compilar TopazTouch SPI (ARM64 Release)
         run: |
           msbuild drivers\TopazTouch\TopazTouch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:ApiValidator_Enable=false /m /v:minimal
           if ($LASTEXITCODE) { throw "TopazTouch build failed" }
@@ -380,5 +483,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FogTouch-arm64
+          name: FogTouchSPI-arm64
           path: out/TopazTouch

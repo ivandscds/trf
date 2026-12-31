@@ -1,4 +1,3 @@
-
 name: Build FogTouch (Novatek NVT-ts 720x1650)
 
 on:
@@ -13,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Adaptar TopazTouch a Novatek 0x62 (Redmi 10C)
+      - name: Adaptar TopazTouch a Novatek (Redmi 10C)
         shell: pwsh
         run: |
           $hw = Get-Content drivers\TopazTouch\hw.h -Raw
@@ -105,15 +104,17 @@ jobs:
               LARGE_INTEGER t; t.QuadPart = -10000LL * Ms; KeDelayExecutionThread(KernelMode, FALSE, &t);
           }
 
+          static UCHAR g_BootAddr = 0x01;
+
+          static NTSTATUS NvtWriteBoot(PGENI_I2C Bus, const UCHAR *Data, ULONG Len)
+          {
+              return GeniI2cWrite(Bus, g_BootAddr, Data, Len, TRUE);
+          }
+
           static NTSTATUS NvtSetPage(PGENI_I2C Bus, ULONG PageAddr)
           {
               UCHAR cmd[3] = { 0xFF, (UCHAR)((PageAddr >> 16) & 0xFF), (UCHAR)((PageAddr >> 8) & 0xFF) };
               return GeniI2cWrite(Bus, TS_I2C_ADDR, cmd, 3, TRUE);
-          }
-
-          static NTSTATUS NvtWrite01(PGENI_I2C Bus, const UCHAR *Data, ULONG Len)
-          {
-              return GeniI2cWrite(Bus, 0x01, Data, Len, TRUE);
           }
 
           static NTSTATUS NvtLoadFirmware(PGENI_I2C Bus, PTLMM_PIN PinReset)
@@ -125,7 +126,10 @@ jobs:
               HANDLE h = NULL;
               PUCHAR fw = NULL;
               NTSTATUS st;
-              ULONG fwSize, codeLen, off;
+              ULONG fwSize, codeLen, off, k;
+              UCHAR stopCmd[2] = { 0x00, 0xA5 };
+              UCHAR bootCmd[2] = { 0x00, 0x69 };
+              UCHAR cand[3] = { 0x01, 0x55, 0x60 };
 
               InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
               st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
@@ -152,25 +156,25 @@ jobs:
                   return st;
               }
 
-              /* Reset + Stop bootloader CPU (0x00, 0xA5 en direccion I2C 0x01) */
               TlmmSetOutput(PinReset, FALSE);
               TlmmConfig(PinReset, 0, TLMM_PULL_UP, 8, TRUE);
               SleepMs(10);
               TlmmSetOutput(PinReset, TRUE);
               SleepMs(15);
 
-              {
-                  UCHAR stopCmd[2] = { 0x00, 0xA5 };
-                  st = NvtWrite01(Bus, stopCmd, 2);
-                  LogPrint("NVT bootloader stop (0x01): %08x\n", st);
-                  if (!NT_SUCCESS(st)) {
-                      ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
-                      return st;
-                  }
+              st = STATUS_NO_SUCH_DEVICE;
+              for (k = 0; k < 3; k++) {
+                  g_BootAddr = cand[k];
+                  st = NvtWriteBoot(Bus, stopCmd, 2);
+                  LogPrint("NVT bootloader stop (0x%02x): %08x\n", g_BootAddr, st);
+                  if (NT_SUCCESS(st)) break;
+              }
+              if (!NT_SUCCESS(st)) {
+                  ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
+                  return st;
               }
               SleepMs(5);
 
-              /* El header de novatek_ts_fw.bin son los primeros 32 bytes (0x20); el binario empieza en 0x20 -> SRAM 0x10000 */
               codeLen = fwSize - 0x20;
               for (off = 0; off < codeLen; off += 32) {
                   ULONG sramAddr = 0x10000 + off;
@@ -179,24 +183,20 @@ jobs:
                   UCHAR pkt[33];
 
                   if ((off & 0xFF) == 0) {
-                      st = NvtWrite01(Bus, pageCmd, 3);
+                      st = NvtWriteBoot(Bus, pageCmd, 3);
                       if (!NT_SUCCESS(st)) break;
                   }
                   pkt[0] = (UCHAR)(sramAddr & 0xFF);
                   RtlCopyMemory(pkt + 1, fw + 0x20 + off, chunk);
-                  st = NvtWrite01(Bus, pkt, chunk + 1);
+                  st = NvtWriteBoot(Bus, pkt, chunk + 1);
                   if (!NT_SUCCESS(st)) break;
               }
-              LogPrint("NVT fw upload (%u bytes): %08x\n", codeLen, st);
+              LogPrint("NVT fw upload (%u bytes) on 0x%02x: %08x\n", codeLen, g_BootAddr, st);
               ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
               if (!NT_SUCCESS(st)) return st;
 
-              /* Boot firmware (0x00, 0x69 en direccion I2C 0x01) */
-              {
-                  UCHAR bootCmd[2] = { 0x00, 0x69 };
-                  st = NvtWrite01(Bus, bootCmd, 2);
-                  LogPrint("NVT boot cmd (0x01): %08x\n", st);
-              }
+              st = NvtWriteBoot(Bus, bootCmd, 2);
+              LogPrint("NVT boot cmd (0x%02x): %08x\n", g_BootAddr, st);
               SleepMs(60);
               return st;
           }
@@ -235,7 +235,6 @@ jobs:
               Ctx->HwReady = TRUE;
               return STATUS_SUCCESS;
           }
-
           VOID TouchHwDeinit(PDEVICE_CONTEXT Ctx)
           {
               Ctx->HwReady = FALSE;
@@ -383,4 +382,3 @@ jobs:
         with:
           name: FogTouch-arm64
           path: out/TopazTouch
-

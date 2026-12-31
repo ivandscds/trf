@@ -7,13 +7,24 @@ jobs:
   build-uefi:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout mi repo (trf)
+        uses: actions/checkout@v4
 
       - name: Instalar Mono
         run: sudo apt-get update && sudo apt-get install -y mono-complete ca-certificates-mono
 
       - name: Clonar Mu-Silicium
-        run: git clone --recursive https://github.com
+        uses: actions/checkout@v4
+        with:
+          repository: Project-Silicium/Mu-Silicium
+          submodules: recursive
+          path: Mu-Silicium
+
+      - name: Descargar topaz-woa (para DSDT)
+        uses: actions/checkout@v4
+        with:
+          repository: MakrSas/topaz-woa
+          path: topaz-woa
 
       - name: Usar mi DTB
         run: cp fog.dtb Mu-Silicium/Resources/DTBs/fog.dtb
@@ -57,9 +68,7 @@ jobs:
         run: sudo update-ca-certificates -f
 
       - name: DSDT con USB Host y GPU0 (TPZG0610)
-        run: |
-          git clone --depth 1 https://github.com
-          cp topaz-woa/uefi/acpi/tapas-DSDT-xhci.aml Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/fog/DSDT.aml
+        run: cp topaz-woa/uefi/acpi/tapas-DSDT-xhci.aml Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/fog/DSDT.aml
 
       - name: Compilar UEFI
         run: python3 build_uefi.py -d fog
@@ -77,8 +86,10 @@ jobs:
   build-driver:
     runs-on: windows-2022
     steps:
-      - name: Clonar topaz-woa
-        run: git clone --depth 1 https://github.com .
+      - name: Descargar topaz-woa
+        uses: actions/checkout@v4
+        with:
+          repository: MakrSas/topaz-woa
 
       - name: Adaptar TopazGpuW a 720x1650 (Redmi 10C)
         shell: pwsh

@@ -52,6 +52,11 @@ jobs:
       - name: Certificados
         run: sudo update-ca-certificates -f
 
+      - name: USB como host
+        run: |
+          git clone --depth 1 https://github.com/MakrSas/topaz-woa.git
+          cp topaz-woa/uefi/acpi/tapas-DSDT-xhci.aml Mu-Silicium/Silicium-ACPI/Platforms/Xiaomi/fog/DSDT.aml
+      
       - name: Compilar
         run: python3 build_uefi.py -d fog
         working-directory: Mu-Silicium

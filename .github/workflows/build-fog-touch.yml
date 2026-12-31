@@ -1,4 +1,4 @@
-```yaml
+
 name: Build FogTouch (Novatek NVT-ts 720x1650)
 
 on:
@@ -383,4 +383,4 @@ jobs:
         with:
           name: FogTouch-arm64
           path: out/TopazTouch
-```
+

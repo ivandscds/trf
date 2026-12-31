@@ -1,3 +1,4 @@
+
 name: Build FogTouch (Novatek NVT-ts 720x1650)
 
 on:
@@ -110,10 +111,100 @@ jobs:
               return GeniI2cWrite(Bus, TS_I2C_ADDR, cmd, 3, TRUE);
           }
 
+          static NTSTATUS NvtWrite01(PGENI_I2C Bus, const UCHAR *Data, ULONG Len)
+          {
+              return GeniI2cWrite(Bus, 0x01, Data, Len, TRUE);
+          }
+
+          static NTSTATUS NvtLoadFirmware(PGENI_I2C Bus, PTLMM_PIN PinReset)
+          {
+              UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\topaz\\fw\\touch\\novatek_ts_fw.bin");
+              OBJECT_ATTRIBUTES oa;
+              IO_STATUS_BLOCK iosb;
+              FILE_STANDARD_INFORMATION fsi;
+              HANDLE h = NULL;
+              PUCHAR fw = NULL;
+              NTSTATUS st;
+              ULONG fwSize, codeLen, off;
+
+              InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+              st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+              if (!NT_SUCCESS(st)) {
+                  LogPrint("NVT fw open failed: %08x\n", st);
+                  return st;
+              }
+              st = ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+              if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart <= 0x20 || fsi.EndOfFile.QuadPart > 0x40000) {
+                  ZwClose(h);
+                  return STATUS_INVALID_IMAGE_FORMAT;
+              }
+              fwSize = fsi.EndOfFile.LowPart;
+              fw = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, fwSize, TOPAZ_POOL_TAG);
+              if (fw == NULL) {
+                  ZwClose(h);
+                  return STATUS_INSUFFICIENT_RESOURCES;
+              }
+              st = ZwReadFile(h, NULL, NULL, NULL, &iosb, fw, fwSize, NULL, NULL);
+              ZwClose(h);
+              if (!NT_SUCCESS(st)) {
+                  ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
+                  return st;
+              }
+
+              /* Reset + Stop bootloader CPU (0x00, 0xA5 en direccion I2C 0x01) */
+              TlmmSetOutput(PinReset, FALSE);
+              TlmmConfig(PinReset, 0, TLMM_PULL_UP, 8, TRUE);
+              SleepMs(10);
+              TlmmSetOutput(PinReset, TRUE);
+              SleepMs(15);
+
+              {
+                  UCHAR stopCmd[2] = { 0x00, 0xA5 };
+                  st = NvtWrite01(Bus, stopCmd, 2);
+                  LogPrint("NVT bootloader stop (0x01): %08x\n", st);
+                  if (!NT_SUCCESS(st)) {
+                      ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
+                      return st;
+                  }
+              }
+              SleepMs(5);
+
+              /* El header de novatek_ts_fw.bin son los primeros 32 bytes (0x20); el binario empieza en 0x20 -> SRAM 0x10000 */
+              codeLen = fwSize - 0x20;
+              for (off = 0; off < codeLen; off += 32) {
+                  ULONG sramAddr = 0x10000 + off;
+                  ULONG chunk = min(32u, codeLen - off);
+                  UCHAR pageCmd[3] = { 0xFF, (UCHAR)((sramAddr >> 16) & 0xFF), (UCHAR)((sramAddr >> 8) & 0xFF) };
+                  UCHAR pkt[33];
+
+                  if ((off & 0xFF) == 0) {
+                      st = NvtWrite01(Bus, pageCmd, 3);
+                      if (!NT_SUCCESS(st)) break;
+                  }
+                  pkt[0] = (UCHAR)(sramAddr & 0xFF);
+                  RtlCopyMemory(pkt + 1, fw + 0x20 + off, chunk);
+                  st = NvtWrite01(Bus, pkt, chunk + 1);
+                  if (!NT_SUCCESS(st)) break;
+              }
+              LogPrint("NVT fw upload (%u bytes): %08x\n", codeLen, st);
+              ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
+              if (!NT_SUCCESS(st)) return st;
+
+              /* Boot firmware (0x00, 0x69 en direccion I2C 0x01) */
+              {
+                  UCHAR bootCmd[2] = { 0x00, 0x69 };
+                  st = NvtWrite01(Bus, bootCmd, 2);
+                  LogPrint("NVT boot cmd (0x01): %08x\n", st);
+              }
+              SleepMs(60);
+              return st;
+          }
+
           NTSTATUS TouchHwInit(PDEVICE_CONTEXT Ctx)
           {
               NTSTATUS status;
-              UCHAR buf[8] = {0};
+              UCHAR buf[8] = {0}, addr;
 
               status = TlmmPinMap(&Ctx->PinSda, TLMM_TILE_WEST, TS_PIN_I2C_SDA);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinScl, TLMM_TILE_WEST, TS_PIN_I2C_SCL);
@@ -129,16 +220,19 @@ jobs:
               status = GeniI2cInit(&Ctx->Bus, QUP0_SE2_BASE);
               if (!NT_SUCCESS(status)) return status;
 
+              /* Escaneo I2C rapido en QUP0_SE2 */
+              for (addr = 1; addr < 0x7F; addr++) {
+                  UCHAR dummy = 0xFF;
+                  if (NT_SUCCESS(GeniI2cWrite(&Ctx->Bus, addr, &dummy, 1, TRUE))) {
+                      LogPrint("I2C scan ACK at 0x%02x\n", addr);
+                  }
+              }
+
               status = NvtSetPage(&Ctx->Bus, 0x11E00);
-              LogPrint("NVT probe no-reset (0x62): %08x\n", status);
               if (!NT_SUCCESS(status)) {
-                  TlmmSetOutput(&Ctx->PinReset, FALSE);
-                  TlmmConfig(&Ctx->PinReset, 0, TLMM_PULL_UP, 8, TRUE);
-                  SleepMs(20);
-                  TlmmSetOutput(&Ctx->PinReset, TRUE);
-                  SleepMs(250);
+                  NvtLoadFirmware(&Ctx->Bus, &Ctx->PinReset);
                   status = NvtSetPage(&Ctx->Bus, 0x11E00);
-                  LogPrint("NVT probe after reset (0x62): %08x\n", status);
+                  LogPrint("NVT probe after fw load (0x62): %08x\n", status);
               }
               if (NT_SUCCESS(status)) {
                   GeniI2cReadReg(&Ctx->Bus, TS_I2C_ADDR, 0x00, buf, 8);
@@ -148,6 +242,7 @@ jobs:
               Ctx->HwReady = TRUE;
               return STATUS_SUCCESS;
           }
+
           VOID TouchHwDeinit(PDEVICE_CONTEXT Ctx)
           {
               Ctx->HwReady = FALSE;

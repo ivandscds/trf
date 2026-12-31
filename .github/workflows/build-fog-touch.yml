@@ -1,4 +1,4 @@
-
+```yaml
 name: Build FogTouch (Novatek NVT-ts 720x1650)
 
 on:
@@ -204,7 +204,7 @@ jobs:
           NTSTATUS TouchHwInit(PDEVICE_CONTEXT Ctx)
           {
               NTSTATUS status;
-              UCHAR buf[8] = {0}, addr;
+              UCHAR buf[8] = {0};
 
               status = TlmmPinMap(&Ctx->PinSda, TLMM_TILE_WEST, TS_PIN_I2C_SDA);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinScl, TLMM_TILE_WEST, TS_PIN_I2C_SCL);
@@ -220,15 +220,8 @@ jobs:
               status = GeniI2cInit(&Ctx->Bus, QUP0_SE2_BASE);
               if (!NT_SUCCESS(status)) return status;
 
-              /* Escaneo I2C rapido en QUP0_SE2 */
-              for (addr = 1; addr < 0x7F; addr++) {
-                  UCHAR dummy = 0xFF;
-                  if (NT_SUCCESS(GeniI2cWrite(&Ctx->Bus, addr, &dummy, 1, TRUE))) {
-                      LogPrint("I2C scan ACK at 0x%02x\n", addr);
-                  }
-              }
-
               status = NvtSetPage(&Ctx->Bus, 0x11E00);
+              LogPrint("NVT probe no-reset (0x62): %08x\n", status);
               if (!NT_SUCCESS(status)) {
                   NvtLoadFirmware(&Ctx->Bus, &Ctx->PinReset);
                   status = NvtSetPage(&Ctx->Bus, 0x11E00);
@@ -390,3 +383,4 @@ jobs:
         with:
           name: FogTouch-arm64
           path: out/TopazTouch
+```

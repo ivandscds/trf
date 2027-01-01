@@ -70,7 +70,7 @@ jobs:
           NTSTATUS GeniSpiInit(PGENI_I2C Bus, ULONGLONG SeBase)
           {
               NTSTATUS status;
-              ULONG v;
+              ULONG v, i;
               status = MmioMap(&Bus->Se, SeBase, GENI_SE_SIZE);
               if (!NT_SUCCESS(status)) return status;
               Bus->Proto = (MmioRead32(&Bus->Se, GENI_FW_REVISION_RO) >> 8) & 0xFF;
@@ -80,6 +80,15 @@ jobs:
                        MmioRead32(&Bus->Se, SE_GENI_STATUS));
               if (Bus->Proto != GENI_PROTO_SPI) return STATUS_DEVICE_CONFIGURATION_ERROR;
               if (Bus->TxDepth == 0) Bus->TxDepth = 16;
+
+              /* Si quedo un comando activo colgado, abortarlo primero */
+              if (MmioRead32(&Bus->Se, SE_GENI_STATUS) & 1u) {
+                  MmioWrite32(&Bus->Se, SE_GENI_M_CMD_CTRL_REG, (1u << 2));
+                  for (i = 0; i < 2000; i++) {
+                      if ((MmioRead32(&Bus->Se, SE_GENI_STATUS) & 1u) == 0) break;
+                      KeStallExecutionProcessor(5);
+                  }
+              }
 
               GeniIrqClear(Bus);
               MmioWrite32(&Bus->Se, GENI_CGC_CTRL, MmioRead32(&Bus->Se, GENI_CGC_CTRL) | 0x7F);
@@ -95,14 +104,14 @@ jobs:
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_EN, v);
               GeniConfigPacking(Bus);
 
-              /* SPI Mode 0 (CPOL=0, CPHA=0), ~4.8 MHz desde 19.2 MHz XO (div=4) */
-              MmioWrite32(&Bus->Se, SE_SPI_CPHA, 0);
-              MmioWrite32(&Bus->Se, SE_SPI_LOOPBACK, 0);
-              MmioWrite32(&Bus->Se, SE_SPI_CPOL, 0);
-              MmioWrite32(&Bus->Se, SE_SPI_DEMUX_SEL, 0);
-              MmioWrite32(&Bus->Se, SE_SPI_DEMUX_OUTPUT_INV, 1);
-              MmioWrite32(&Bus->Se, SE_SPI_PRE_POST_CMD_DLY, 0);
-              MmioWrite32(&Bus->Se, SE_SPI_WORD_LEN, (4u << 5)); /* 8 bits */
+              /* Offsets QUPv3 GENI SPI */
+              MmioWrite32(&Bus->Se, 0x224, 0);          /* SE_SPI_CPHA = 0 */
+              MmioWrite32(&Bus->Se, 0x22C, 0);          /* SE_SPI_LOOPBACK = 0 */
+              MmioWrite32(&Bus->Se, 0x230, 0);          /* SE_SPI_CPOL = 0 */
+              MmioWrite32(&Bus->Se, 0x250, 0);          /* SE_SPI_DEMUX_SEL = CS0 */
+              MmioWrite32(&Bus->Se, 0x24C, 1);          /* SE_SPI_DEMUX_OUTPUT_INV */
+              MmioWrite32(&Bus->Se, 0x25C, 0);          /* SE_SPI_TRANS_CFG */
+              MmioWrite32(&Bus->Se, 0x268, (4u << 5));  /* SE_SPI_WORD_LEN = 8 bits */
               MmioWrite32(&Bus->Se, SE_GENI_CLK_SEL, 0);
               MmioWrite32(&Bus->Se, GENI_SER_M_CLK_CFG, (4u << 4) | 1u);
               return STATUS_SUCCESS;
@@ -115,9 +124,9 @@ jobs:
               KeStallExecutionProcessor(2);
 
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-              MmioWrite32(&Bus->Se, SE_SPI_TX_TRANS_LEN, Len);
-              MmioWrite32(&Bus->Se, SE_SPI_RX_TRANS_LEN, Len);
-              MmioWrite32(&Bus->Se, SE_GENI_M_CMD0, (3u << M_OPCODE_SHIFT));
+              MmioWrite32(&Bus->Se, 0x26C, Len); /* SE_SPI_TX_TRANS_LEN */
+              MmioWrite32(&Bus->Se, 0x270, Len); /* SE_SPI_RX_TRANS_LEN */
+              MmioWrite32(&Bus->Se, SE_GENI_M_CMD0, (3u << M_OPCODE_SHIFT)); /* SPI_FULL_DUPLEX */
 
               while ((txDone < Len || rxDone < Len) && spins++ < 5000) {
                   if (txDone < Len && (MmioRead32(&Bus->Se, SE_GENI_TX_FIFO_STATUS) & TX_FIFO_WC_MASK) < Bus->TxDepth) {
@@ -147,11 +156,7 @@ jobs:
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, st);
               KeStallExecutionProcessor(2);
               TlmmSetOutput(Cs, TRUE);
-              if ((st & M_CMD_DONE_EN) == 0) {
-                  LogPrint("GENI SPI timeout: irq=%08x tx=%u/%u rx=%u/%u spins=%u\n", st, txDone, Len, rxDone, Len, spins);
-                  return STATUS_IO_TIMEOUT;
-              }
-              return STATUS_SUCCESS;
+              return (st & M_CMD_DONE_EN) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
           }
           '@
           Add-Content drivers\TopazTouch\hwio.c $hwioAdd -NoNewline

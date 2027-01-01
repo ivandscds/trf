@@ -12,31 +12,6 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Adaptar Vol+ a GPIO 96 (TLMM_WEST) en Redmi 10C
-        shell: pwsh
-        run: |
-          $c = Get-Content drivers\TopazButtons\driver.c -Raw
-          $c = $c -replace 'volatile UCHAR\s+\*GpioObs;', 'volatile UCHAR *GpioObs; volatile UCHAR *TlmmVolUp;'
-          $c = $c -replace 'ctx->GpioObs != NULL && NT_SUCCESS\(ObsRead\(ctx->GpioObs, GPIO_RT_STS, &lvl\)\)', '(ctx->TlmmVolUp != NULL && ((lvl = (UCHAR)(READ_REGISTER_ULONG((volatile ULONG *)(ctx->TlmmVolUp + 4)) & 1u)), TRUE))'
-          $c = $c -replace 'if \(Ctx->GpioObs != NULL\) \{\s*MmUnmapIoSpace\(\(PVOID\)Ctx->GpioObs, SPMI_OBS_STRIDE\);\s*Ctx->GpioObs = NULL;\s*\}', @'
-          if (Ctx->GpioObs != NULL) { MmUnmapIoSpace((PVOID)Ctx->GpioObs, SPMI_OBS_STRIDE); Ctx->GpioObs = NULL; }
-          if (Ctx->TlmmVolUp != NULL) { MmUnmapIoSpace((PVOID)Ctx->TlmmVolUp, 0x1000); Ctx->TlmmVolUp = NULL; }
-          '@
-          $c = $c -replace 'Ctx->HwReady = TRUE;', @'
-          {
-              PHYSICAL_ADDRESS tpa;
-              tpa.QuadPart = 0x00560000LL; /* TLMM_WEST (0x500000) + 0x1000 * 96 */
-              Ctx->TlmmVolUp = (volatile UCHAR *)MmMapIoSpaceEx(tpa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
-              if (Ctx->TlmmVolUp != NULL) {
-                  WRITE_REGISTER_ULONG((volatile ULONG *)Ctx->TlmmVolUp, 0x03); /* func=0 (GPIO), pull-up=3, input */
-                  Ctx->VolUpSeenHigh = (READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TlmmVolUp + 4)) & 1u) != 0;
-                  LogPrint("Vol+ TLMM GPIO96 mapped, level=%u\n", Ctx->VolUpSeenHigh ? 1 : 0);
-              }
-          }
-          Ctx->HwReady = TRUE;
-          '@
-          Set-Content drivers\TopazButtons\driver.c $c -NoNewline
-
       - uses: microsoft/setup-msbuild@v2
 
       - name: Compilar TopazButtons (ARM64 Release)

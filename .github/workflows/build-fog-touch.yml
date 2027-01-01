@@ -70,44 +70,54 @@ jobs:
           NTSTATUS GeniSpiInit(PGENI_I2C Bus, ULONGLONG SeBase)
           {
               NTSTATUS status;
-              ULONG v, i;
+              ULONG v, i, st;
               status = MmioMap(&Bus->Se, SeBase, GENI_SE_SIZE);
               if (!NT_SUCCESS(status)) return status;
               Bus->Proto = (MmioRead32(&Bus->Se, GENI_FW_REVISION_RO) >> 8) & 0xFF;
               Bus->TxDepth = (MmioRead32(&Bus->Se, SE_HW_PARAM_0) >> 16) & 0x3F;
+              st = MmioRead32(&Bus->Se, SE_GENI_STATUS);
               LogPrint("GENI SPI %llx: fw_rev=%08x proto=%u tx_depth=%u status=%08x\n",
-                       SeBase, MmioRead32(&Bus->Se, GENI_FW_REVISION_RO), Bus->Proto, Bus->TxDepth,
-                       MmioRead32(&Bus->Se, SE_GENI_STATUS));
+                       SeBase, MmioRead32(&Bus->Se, GENI_FW_REVISION_RO), Bus->Proto, Bus->TxDepth, st);
               if (Bus->Proto != GENI_PROTO_SPI) return STATUS_DEVICE_CONFIGURATION_ERROR;
               if (Bus->TxDepth == 0) Bus->TxDepth = 16;
 
-              /* Si quedo un comando activo colgado, abortarlo primero */
-              if (MmioRead32(&Bus->Se, SE_GENI_STATUS) & 1u) {
-                  MmioWrite32(&Bus->Se, SE_GENI_M_CMD_CTRL_REG, (1u << 2));
-                  for (i = 0; i < 2000; i++) {
-                      if ((MmioRead32(&Bus->Se, SE_GENI_STATUS) & 1u) == 0) break;
-                      KeStallExecutionProcessor(5);
+              /* 1. Pasar de modo GSI/DMA a modo FIFO CPU */
+              MmioWrite32(&Bus->Se, SE_GSI_EVENT_EN, 0);
+              MmioWrite32(&Bus->Se, SE_GENI_DMA_MODE_EN, 0);
+              MmioWrite32(&Bus->Se, SE_IRQ_EN, (1u << 2) | (1u << 3));
+              MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_EN, 0xFFFFFFFF);
+              MmioWrite32(&Bus->Se, 0x644, 0xFFFFFFFF); /* SE_GENI_S_IRQ_EN */
+
+              /* 2. Cancelar y abortar cualquier comando activo en Maestro (bit 0) y Esclavo (bit 6) */
+              if (st & 0x41u) {
+                  MmioWrite32(&Bus->Se, SE_GENI_M_CMD_CTRL_REG, (1u << 1)); /* CANCEL */
+                  MmioWrite32(&Bus->Se, 0x634, (1u << 1));                  /* S_CANCEL */
+                  KeStallExecutionProcessor(100);
+                  MmioWrite32(&Bus->Se, SE_GENI_M_CMD_CTRL_REG, (1u << 2)); /* ABORT */
+                  MmioWrite32(&Bus->Se, 0x634, (1u << 2));                  /* S_ABORT */
+                  for (i = 0; i < 5000; i++) {
+                      st = MmioRead32(&Bus->Se, SE_GENI_STATUS);
+                      if ((st & 0x41u) == 0) break;
+                      KeStallExecutionProcessor(2);
                   }
+                  LogPrint("GENI SPI after abort: status=%08x m_irq=%08x s_irq=%08x\n",
+                           st, MmioRead32(&Bus->Se, SE_GENI_M_IRQ_STATUS), MmioRead32(&Bus->Se, 0x640));
               }
 
               GeniIrqClear(Bus);
+              MmioWrite32(&Bus->Se, 0x648, 0xFFFFFFFF); /* SE_GENI_S_IRQ_CLEAR */
               MmioWrite32(&Bus->Se, GENI_CGC_CTRL, MmioRead32(&Bus->Se, GENI_CGC_CTRL) | 0x7F);
               MmioWrite32(&Bus->Se, GENI_OUTPUT_CTRL, 0x7F);
-              MmioWrite32(&Bus->Se, GENI_FORCE_DEFAULT_REG, 1);
-              MmioWrite32(&Bus->Se, SE_IRQ_EN, MmioRead32(&Bus->Se, SE_IRQ_EN) | (1u << 2) | (1u << 3));
-              MmioWrite32(&Bus->Se, SE_GENI_DMA_MODE_EN, MmioRead32(&Bus->Se, SE_GENI_DMA_MODE_EN) & ~1u);
-              MmioWrite32(&Bus->Se, SE_GSI_EVENT_EN, 0);
               MmioWrite32(&Bus->Se, SE_GENI_RX_WATERMARK_REG, Bus->TxDepth - 1);
               MmioWrite32(&Bus->Se, SE_GENI_RX_RFR_WATERMARK_REG, Bus->TxDepth);
-              v = MmioRead32(&Bus->Se, SE_GENI_M_IRQ_EN);
-              v |= M_CMD_DONE_EN | M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN | M_CMD_ABORT_EN | M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN;
+              v = M_CMD_DONE_EN | M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN | M_CMD_ABORT_EN | M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN;
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_EN, v);
               GeniConfigPacking(Bus);
 
-              /* Offsets QUPv3 GENI SPI */
-              MmioWrite32(&Bus->Se, 0x224, 0);          /* SE_SPI_CPHA = 0 */
-              MmioWrite32(&Bus->Se, 0x22C, 0);          /* SE_SPI_LOOPBACK = 0 */
-              MmioWrite32(&Bus->Se, 0x230, 0);          /* SE_SPI_CPOL = 0 */
+              /* 3. Configuracion SPI Mode 0, 8 bits, ~4.8 MHz */
+              MmioWrite32(&Bus->Se, 0x224, 0);          /* SE_SPI_CPHA */
+              MmioWrite32(&Bus->Se, 0x22C, 0);          /* SE_SPI_LOOPBACK */
+              MmioWrite32(&Bus->Se, 0x230, 0);          /* SE_SPI_CPOL */
               MmioWrite32(&Bus->Se, 0x250, 0);          /* SE_SPI_DEMUX_SEL = CS0 */
               MmioWrite32(&Bus->Se, 0x24C, 1);          /* SE_SPI_DEMUX_OUTPUT_INV */
               MmioWrite32(&Bus->Se, 0x25C, 0);          /* SE_SPI_TRANS_CFG */

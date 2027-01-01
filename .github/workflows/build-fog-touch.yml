@@ -1,4 +1,4 @@
-name: Build FogTouch SPI BitBang (Novatek NVT-ts 720x1650)
+name: Build FogTouch NT36525B SPI (720x1650)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Adaptar TopazTouch a Novatek SPI BitBang (Redmi 10C)
+      - name: Adaptar TopazTouch a NT36525B SPI (Redmi 10C)
         shell: pwsh
         run: |
           $hw = Get-Content drivers\TopazTouch\hw.h -Raw
@@ -22,17 +22,21 @@ jobs:
           $hw = $hw -replace '#define TS_RAW_MAX_X\s+1349', '#define TS_RAW_MAX_X             720'
           $hw = $hw -replace '#define TS_RAW_MAX_Y\s+2999', '#define TS_RAW_MAX_Y             1650'
           Set-Content drivers\TopazTouch\hw.h $hw -NoNewline
+
           $drvH = Get-Content drivers\TopazTouch\driver.h -Raw
           $drvH = $drvH -replace 'TLMM_PIN\s+PinSda, PinScl, PinIrq, PinReset, PinAvdd;', 'TLMM_PIN PinSda, PinScl, PinIrq, PinReset, PinAvdd, PinMiso, PinMosi, PinClk, PinCs;'
           Set-Content drivers\TopazTouch\driver.h $drvH -NoNewline
+
           $touch = @'
           #include "driver.h"
+
           #define REPORTID_TOUCH  0x01
           #define REPORTID_MAXCNT 0x02
           #define LE16(v) (UCHAR)((v) & 0xFF), (UCHAR)(((v) >> 8) & 0xFF)
           #define PHYS_X 690
           #define PHYS_Y 1535
           #define NVT_DATA_LEN 65
+
           #define FINGER_COLLECTION(maxx, maxy) \
               0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, \
               0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, \
@@ -42,6 +46,7 @@ jobs:
               0x26, LE16(maxx), 0x46, LE16(PHYS_X), 0x09, 0x30, 0x81, 0x02, \
               0x26, LE16(maxy), 0x46, LE16(PHYS_Y), 0x09, 0x31, 0x81, 0x02, \
               0x55, 0x00, 0x65, 0x00, 0x45, 0x00, 0xC0
+
           static const UCHAR g_ReportDescriptor[] = {
               0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, REPORTID_TOUCH,
               FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y), FINGER_COLLECTION(TS_DISPLAY_X, TS_DISPLAY_Y),
@@ -62,6 +67,7 @@ jobs:
           typedef struct _TOUCH_FINGER { UCHAR Tip; UCHAR Id; USHORT X; USHORT Y; } TOUCH_FINGER;
           typedef struct _TOUCH_REPORT { UCHAR ReportId; TOUCH_FINGER Finger[TS_MAX_CONTACTS]; USHORT ScanTime; UCHAR Count; } TOUCH_REPORT;
           #pragma pack(pop)
+
           static VOID EvtVhfGetFeature(PVOID ClientContext, VHFOPERATIONHANDLE Op, PVOID OpContext, PHID_XFER_PACKET Packet)
           {
               NTSTATUS status = STATUS_INVALID_PARAMETER;
@@ -73,6 +79,7 @@ jobs:
               }
               VhfAsyncOperationComplete(Op, status);
           }
+
           NTSTATUS TouchVhfCreate(PDEVICE_CONTEXT Ctx)
           {
               VHF_CONFIG cfg;
@@ -89,15 +96,17 @@ jobs:
               Ctx->VhfStarted = NT_SUCCESS(status);
               return status;
           }
+
           VOID TouchVhfDelete(PDEVICE_CONTEXT Ctx)
           {
               if (Ctx->Vhf != NULL) { VhfDelete(Ctx->Vhf, TRUE); Ctx->Vhf = NULL; Ctx->VhfStarted = FALSE; }
           }
+
           static VOID SleepMs(ULONG Ms)
           {
               LARGE_INTEGER t; t.QuadPart = -10000LL * Ms; KeDelayExecutionThread(KernelMode, FALSE, &t);
           }
-          /* SPI Mode 0 (CPOL=0, CPHA=0) por GPIO directo en TLMM (GPIO 0=MISO, 1=MOSI, 2=CLK, 3=CS) */
+
           static UCHAR SpiBitBangByte(PDEVICE_CONTEXT Ctx, UCHAR OutByte)
           {
               UCHAR inByte = 0;
@@ -112,6 +121,7 @@ jobs:
               }
               return inByte;
           }
+
           static VOID SpiBitBangXfer(PDEVICE_CONTEXT Ctx, const UCHAR *Tx, UCHAR *Rx, ULONG Len)
           {
               ULONG i;
@@ -126,51 +136,54 @@ jobs:
               TlmmSetOutput(&Ctx->PinCs, TRUE);
               KeStallExecutionProcessor(2);
           }
+
+          /* Protocolo real de nt36525b_spi: WRITE = (Reg | 0x80), READ = (Reg & 0x7F) + 1 dummy byte */
           static VOID NvtSpiWrite(PDEVICE_CONTEXT Ctx, UCHAR Reg, const UCHAR *Data, ULONG Len)
           {
               UCHAR tx[40];
-              if (Len + 2 > sizeof(tx)) return;
-              tx[0] = 0x00;
-              tx[1] = Reg;
-              if (Len > 0) RtlCopyMemory(tx + 2, Data, Len);
-              SpiBitBangXfer(Ctx, tx, NULL, Len + 2);
+              if (Len + 1 > sizeof(tx)) return;
+              tx[0] = (UCHAR)(Reg | 0x80);
+              if (Len > 0 && Data != NULL) RtlCopyMemory(tx + 1, Data, Len);
+              SpiBitBangXfer(Ctx, tx, NULL, Len + 1);
           }
+
           static VOID NvtSpiRead(PDEVICE_CONTEXT Ctx, UCHAR Reg, UCHAR *Out, ULONG Len)
           {
               UCHAR tx[80], rx[80];
               if (Len + 2 > sizeof(tx)) return;
               RtlZeroMemory(tx, Len + 2);
-              tx[0] = (UCHAR)(0x80 | Reg);
-              tx[1] = 0x00;
+              tx[0] = (UCHAR)(Reg & 0x7F);
+              tx[1] = 0x00; /* DUMMY_BYTES = 1 */
               SpiBitBangXfer(Ctx, tx, rx, Len + 2);
               RtlCopyMemory(Out, rx + 2, Len);
           }
-          static VOID NvtSpiSetPage(PDEVICE_CONTEXT Ctx, ULONG PageAddr)
+
+          /* Paginacion real de nt36525b_spi: [0xFF, (addr >> 15), (addr >> 7)] */
+          static VOID NvtSpiSetPage(PDEVICE_CONTEXT Ctx, ULONG Addr)
           {
-              UCHAR p[2] = { (UCHAR)((PageAddr >> 16) & 0xFF), (UCHAR)((PageAddr >> 8) & 0xFF) };
+              UCHAR p[2] = { (UCHAR)((Addr >> 15) & 0xFF), (UCHAR)((Addr >> 7) & 0xFF) };
               NvtSpiWrite(Ctx, 0xFF, p, 2);
           }
-          static VOID NvtSpiUploadSection(PDEVICE_CONTEXT Ctx, const UCHAR *Fw, ULONG BinOff, ULONG SramAddr, ULONG Size)
+
+          static VOID NvtWriteAddr(PDEVICE_CONTEXT Ctx, ULONG Addr, UCHAR Val)
+          {
+              NvtSpiSetPage(Ctx, Addr);
+              NvtSpiWrite(Ctx, (UCHAR)(Addr & 0x7F), &Val, 1);
+          }
+
+          static VOID NvtSpiUploadSection(PDEVICE_CONTEXT Ctx, const UCHAR *Fw, ULONG FwLen, ULONG BinOff, ULONG SramAddr, ULONG Size)
           {
               ULONG off;
+              if (BinOff > FwLen || Size > FwLen - BinOff) return;
               for (off = 0; off < Size; off += 32) {
                   ULONG addr = SramAddr + off;
                   ULONG chunk = min(32u, Size - off);
-                  if ((off & 0xFF) == 0) NvtSpiSetPage(Ctx, addr);
-                  NvtSpiWrite(Ctx, (UCHAR)(addr & 0xFF), Fw + BinOff + off, chunk);
+                  if ((off & 0x7F) == 0) NvtSpiSetPage(Ctx, addr);
+                  NvtSpiWrite(Ctx, (UCHAR)(addr & 0x7F), Fw + BinOff + off, chunk);
+                  if ((off & 0x3FF) == 0) SleepMs(1);
               }
           }
-          static VOID NvtSpiResetAndStop(PDEVICE_CONTEXT Ctx)
-          {
-              UCHAR stopVal = 0xA5;
-              TlmmSetOutput(&Ctx->PinReset, FALSE);
-              TlmmConfig(&Ctx->PinReset, 0, TLMM_PULL_UP, 8, TRUE);
-              SleepMs(10);
-              TlmmSetOutput(&Ctx->PinReset, TRUE);
-              SleepMs(15);
-              NvtSpiWrite(Ctx, 0x00, &stopVal, 1);
-              SleepMs(5);
-          }
+
           static NTSTATUS NvtSpiLoadFirmware(PDEVICE_CONTEXT Ctx)
           {
               UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\topaz\\fw\\touch\\novatek_ts_fw.bin");
@@ -181,7 +194,8 @@ jobs:
               PUCHAR fw = NULL;
               NTSTATUS st;
               ULONG fwSize;
-              UCHAR bootVal = 0x69, idBuf[8] = {0};
+              UCHAR idBuf[6] = {0};
+
               InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
               st = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
                                 FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
@@ -194,20 +208,30 @@ jobs:
               st = ZwReadFile(h, NULL, NULL, NULL, &iosb, fw, fwSize, NULL, NULL);
               ZwClose(h);
               if (!NT_SUCCESS(st)) { ExFreePoolWithTag(fw, TOPAZ_POOL_TAG); return st; }
-              NvtSpiResetAndStop(Ctx);
-              /* Leer Chip ID en pagina 0x1F600 para verificar comunicacion fisica SPI */
-              NvtSpiSetPage(Ctx, 0x1F600);
+
+              /* Secuencia real de nvt_ts_probe: eng_reset -> sw_reset_idle (SWRST_N8_ADDR = 0x03F0FE) */
+              NvtWriteAddr(Ctx, 0x7FFF80, 0x5A);
+              SleepMs(5);
+              NvtWriteAddr(Ctx, 0x03F0FE, 0xAA);
+              SleepMs(15);
+
+              /* Leer Chip ID en 0x1F64E */
+              NvtSpiSetPage(Ctx, 0x1F64E);
               NvtSpiRead(Ctx, 0x4E, idBuf, 6);
-              LogPrint("NVT ChipID (0x1F64E): %02x %02x %02x %02x %02x %02x\n",
+              LogPrint("NVT NT36525B ChipID (0x1F64E): %02x %02x %02x %02x %02x %02x\n",
                        idBuf[0], idBuf[1], idBuf[2], idBuf[3], idBuf[4], idBuf[5]);
-              /* Cargar las 3 secciones reales (ILM + DLM2 + DLM1) */
-              NvtSpiUploadSection(Ctx, fw, 0x00100, 0x10000, 0x14700);
-              NvtSpiUploadSection(Ctx, fw, 0x14800, 0x24E00, 0x01400);
-              NvtSpiUploadSection(Ctx, fw, 0x1A000, 0x2B800, 0x00800);
+
+              /* Subir las 3 secciones (ILM + DLM2 + DLM1) */
+              NvtSpiUploadSection(Ctx, fw, fwSize, 0x00100, 0x10000, 0x14700);
+              NvtSpiUploadSection(Ctx, fw, fwSize, 0x14800, 0x24E00, 0x01400);
+              NvtSpiUploadSection(Ctx, fw, fwSize, 0x1A000, 0x2B800, 0x00800);
               ExFreePoolWithTag(fw, TOPAZ_POOL_TAG);
-              NvtSpiWrite(Ctx, 0x00, &bootVal, 1);
-              SleepMs(60);
-              LogPrint("NVT BitBang multi-section fw uploaded\n");
+
+              /* Bootloader reset (0x69 en SWRST_N8_ADDR 0x03F0FE) + seleccionar EVENT_BUF_ADDR (0x21C00) */
+              NvtWriteAddr(Ctx, 0x03F0FE, 0x69);
+              SleepMs(50);
+              NvtSpiSetPage(Ctx, 0x21C00);
+              LogPrint("NVT NT36525B fw uploaded and booted\n");
               return STATUS_SUCCESS;
           }
           NTSTATUS TouchHwInit(PDEVICE_CONTEXT Ctx)
@@ -215,13 +239,11 @@ jobs:
               NTSTATUS status;
               UCHAR buf[8] = {0};
 
-              /* En SM6225 (khaje), GPIO 0..3, 71 y 80 estan todos en TLMM_TILE_WEST (0x00500000) */
               status = TlmmPinMap(&Ctx->PinMiso, TLMM_TILE_WEST, 0);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinMosi, TLMM_TILE_WEST, 1);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinClk, TLMM_TILE_WEST, 2);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinCs, TLMM_TILE_WEST, 3);
               if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinIrq, TLMM_TILE_WEST, TS_PIN_IRQ);
-              if (NT_SUCCESS(status)) status = TlmmPinMap(&Ctx->PinReset, TLMM_TILE_WEST, TS_PIN_RESET);
               if (!NT_SUCCESS(status)) return status;
 
               TlmmConfig(&Ctx->PinMiso, 0, TLMM_PULL_UP, 4, FALSE);
@@ -232,44 +254,48 @@ jobs:
               TlmmSetOutput(&Ctx->PinCs, TRUE);
               TlmmConfig(&Ctx->PinCs, 0, TLMM_PULL_UP, 4, TRUE);
               TlmmConfig(&Ctx->PinIrq, 0, TLMM_PULL_UP, 8, FALSE);
-              TlmmSetOutput(&Ctx->PinReset, TRUE);
-              TlmmConfig(&Ctx->PinReset, 0, TLMM_PULL_UP, 8, TRUE);
 
               NvtSpiLoadFirmware(Ctx);
-              NvtSpiSetPage(Ctx, 0x11E00);
+              NvtSpiSetPage(Ctx, 0x21C00);
               NvtSpiRead(Ctx, 0x00, buf, 8);
-              LogPrint("NVT WEST head: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+              LogPrint("NVT NT36525B event head: %02x %02x %02x %02x %02x %02x %02x %02x\n",
                        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
 
               Ctx->HwReady = TRUE;
               return STATUS_SUCCESS;
           }
+
           VOID TouchHwDeinit(PDEVICE_CONTEXT Ctx)
           {
               Ctx->HwReady = FALSE;
               TlmmPinUnmap(&Ctx->PinMiso); TlmmPinUnmap(&Ctx->PinMosi);
               TlmmPinUnmap(&Ctx->PinClk); TlmmPinUnmap(&Ctx->PinCs);
-              TlmmPinUnmap(&Ctx->PinIrq); TlmmPinUnmap(&Ctx->PinReset);
+              TlmmPinUnmap(&Ctx->PinIrq);
           }
+
           static VOID TouchProcess(PDEVICE_CONTEXT Ctx, const UCHAR *Buf, ULONGLONG ReadTime)
           {
               TOUCH_REPORT rpt;
               HID_XFER_PACKET pkt;
               ULONG i, n = 0;
               USHORT mask = 0;
+
               RtlZeroMemory(&rpt, sizeof(rpt));
               rpt.ReportId = REPORTID_TOUCH;
+
               for (i = 0; i < TS_MAX_CONTACTS; i++) {
-                  const UCHAR *p = Buf + 1 + 6 * i;
+                  const UCHAR *p = Buf + 6 * i;
                   UCHAR id = (p[0] >> 3);
                   UCHAR st = p[0] & 0x07;
                   BOOLEAN down;
                   ULONG x, y;
+
                   if (id == 0 || id > TS_MAX_CONTACTS || st == 0 || p[0] == 0xFF) continue;
                   id -= 1;
                   down = (st == 1 || st == 2);
                   x = ((ULONG)p[1] << 4) | (p[3] >> 4);
                   y = ((ULONG)p[2] << 4) | (p[3] & 0x0F);
+
                   if (!down && !(Ctx->ActiveMask & (1u << id))) continue;
                   rpt.Finger[n].Tip = down ? 1 : 0;
                   rpt.Finger[n].Id = id;
@@ -298,6 +324,7 @@ jobs:
               pkt.reportBuffer = (PUCHAR)&rpt; pkt.reportBufferLen = sizeof(rpt); pkt.reportId = REPORTID_TOUCH;
               VhfReadReportSubmit(Ctx->Vhf, &pkt);
           }
+
           static KSTART_ROUTINE TouchThread;
           static VOID TouchThread(PVOID Context)
           {
@@ -306,15 +333,20 @@ jobs:
               LARGE_INTEGER period;
               ULONG polls = 0;
               BOOLEAN wasTouching = FALSE;
+
               period.QuadPart = -10000LL * 5;
               ExSetTimerResolution(10000, TRUE);
-              LogPrint("NVT BitBang thread started\n");
+              LogPrint("NVT NT36525B thread started\n");
+
               while (KeWaitForSingleObject(&Ctx->StopEvent, Executive, KernelMode, FALSE, &period) == STATUS_TIMEOUT) {
                   BOOLEAN irqLow = !TlmmGetInput(&Ctx->PinIrq);
                   ULONGLONG readTime;
+
                   polls++;
                   if (!irqLow && !wasTouching && (polls % 20) != 0) continue;
+
                   readTime = KeQueryInterruptTime();
+                  NvtSpiSetPage(Ctx, 0x21C00);
                   NvtSpiRead(Ctx, 0x00, buf, sizeof(buf));
                   TouchProcess(Ctx, buf, readTime);
                   wasTouching = (Ctx->ActiveMask != 0);
@@ -322,6 +354,7 @@ jobs:
               ExSetTimerResolution(0, FALSE);
               PsTerminateSystemThread(STATUS_SUCCESS);
           }
+
           NTSTATUS TouchThreadStart(PDEVICE_CONTEXT Ctx)
           {
               NTSTATUS status;
@@ -332,6 +365,7 @@ jobs:
               ZwClose(Ctx->ThreadHandle); Ctx->ThreadHandle = NULL;
               return status;
           }
+
           VOID TouchThreadStop(PDEVICE_CONTEXT Ctx)
           {
               if (Ctx->Thread != NULL) {
@@ -345,7 +379,7 @@ jobs:
 
       - uses: microsoft/setup-msbuild@v2
 
-      - name: Compilar TopazTouch BitBang (ARM64 Release)
+      - name: Compilar TopazTouch NT36525B (ARM64 Release)
         run: |
           msbuild drivers\TopazTouch\TopazTouch.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:ApiValidator_Enable=false /m /v:minimal
           if ($LASTEXITCODE) { throw "TopazTouch build failed" }
@@ -359,11 +393,13 @@ jobs:
           $bin  = "$kits\bin\$ver"
           $inf2cat = Get-ChildItem "$kits\bin" -Recurse -Filter Inf2Cat.exe | Select-Object -First 1
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=fog-touch test signing" -CertStoreLocation Cert:\CurrentUser\My -NotBefore (Get-Date "2015-01-01") -NotAfter (Get-Date "2045-01-01")
+
           $out = "out\TopazTouch"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item "drivers\TopazTouch\ARM64\Release\TopazTouch.sys" $out
           Copy-Item "drivers\TopazTouch\TopazTouch.inf" $out
           Export-Certificate -Cert $cert -FilePath "$out\fog-touch-test.cer" | Out-Null
+
           & "$bin\x64\stampinf.exe" -f "$out\TopazTouch.inf" -d "*" -a "arm64" -v "0.1.${{ github.run_number }}.0" -k "1.15"
           & $inf2cat.FullName /driver:"$((Resolve-Path $out).Path)" /os:10_NI_ARM64 /uselocaltime
           & "$bin\x64\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint /s My "$out\TopazTouch.sys" "$out\TopazTouch.cat"

@@ -12,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Configurar ADSP en 0x53800000 (0x02E00000) y AmpProbe de solo lectura
+      - name: Configurar ADSP 0x53800000 + APR (apr_audio_svc) + Probe AW87390 (0x58)
         shell: pwsh
         run: |
           $pas = Get-Content drivers\TopazAudio\Pas.c -Raw
@@ -20,12 +20,44 @@ jobs:
           $pas = $pas -replace 'Out \("  PAS mem_setup: ret=%lx res=%lx\\r\\n", \(UINT64\)st, \(UINT64\)res\);', 'Out ("  PAS mem_setup: ret=%lx res=%lx\r\n", (UINT64)st, (UINT64)res); if (st != 0 || res != 0) { s = EFI_SECURITY_VIOLATION; goto done; }'
           Set-Content drivers\TopazAudio\Pas.c $pas -NoNewline
 
+          $gpr = Get-Content drivers\TopazAudio\Gpr.c -Raw
+          $gpr = $gpr -replace '"adsp_apps"', '"apr_audio_svc"'
+          $aprTest = @'
+          STATIC VOID GprSend(UINT32 DestPort, UINT32 Opcode, CONST VOID *Payload, UINT32 Len)
+          {
+            UINT8 buf[20 + 64];
+            UINT32 *w = (UINT32 *)buf;
+            UNREFERENCED_PARAMETER(DestPort); UNREFERENCED_PARAMETER(Opcode);
+            if (Len > 64) return;
+            ZeroMem (buf, sizeof (buf));
+            /* Cabecera APRv2 (20 bytes): ver=0, hdr_size=5 (20B), pkt_type=1 (SEQCMD) */
+            w[0] = (0u) | (5u << 4) | (1u << 8) | ((20u + Len) << 16);
+            w[1] = (3u) | (0x4003u << 8) | (2u << 24); /* src_domain=3(APPS), src_svc=3(CORE), src_port=0x40, dst_domain=2(ADSP) */
+            w[2] = (4u) | (0u << 8);                    /* dst_svc=4(AFE), dst_port=0 */
+            w[3] = mToken++;
+            w[4] = 0x00010002u;                         /* APRV2_IBASIC_CMD_GET_APRV */
+            if (Len > 0 && Payload != NULL) CopyMem (buf + 20, Payload, Len);
+            GlinkSend (CHAN, buf, 20 + Len);
+          }
+          '@
+          $gpr = $gpr -replace '(?s)STATIC VOID GprSend\(.*?\n\}', $aprTest
+          $gpr = $gpr -replace 'if \(h->Opcode == APM_CMD_RSP_GET_SPF_STATE.*?return;\s*\}', @'
+          if (Len >= 20) {
+            CONST UINT32 *w = (CONST UINT32 *)Data;
+            Out ("  t=%u.%03u APR rx %u B: w0=%08x w1=%08x w2=%08x tok=%x op=%08x p0=%08x\r\n",
+                 T, Len, w[0], w[1], w[2], w[3], w[4], Len >= 24 ? w[5] : 0);
+            mSpfState = 1;
+            return;
+          }
+          '@
+          Set-Content drivers\TopazAudio\Gpr.c $gpr -NoNewline
+
           $drv = Get-Content drivers\TopazAudio\driver.c -Raw
           $drv = $drv -replace 'if \(FileExists \(L"\\\\\?\?\\\\C:\\\\topaz\\\\amp\.probe"\)\)', 'if (TRUE)'
           Set-Content drivers\TopazAudio\driver.c $drv -NoNewline
 
           $amp = Get-Content drivers\TopazAudio\amp.c -Raw
-          $amp = $amp -replace '\{ 0x59, "aw87xxx \(Awinic\), chip id reg 0x00", 0x00, 1 \},', '{ 0x58, "aw87xxx/aw882xx (0x58), reg 0x00", 0x00, 1 }, { 0x59, "aw87xxx (0x59), reg 0x00", 0x00, 1 },'
+          $amp = $amp -replace '\{ 0x34, "fs16xx \(FourSemi\), id reg 0x03", 0x03, 2 \},', '{ 0x58, "aw87390 (Awinic), chip id reg 0x00", 0x00, 1 },'
           $busInit = @'
           STATIC BOOLEAN BusOpen(BOOLEAN Log)
           {

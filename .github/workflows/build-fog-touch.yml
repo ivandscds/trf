@@ -56,6 +56,17 @@ jobs:
               return (cbcr & GCC_CBCR_CLK_OFF) ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
           }
 
+          /* Offsets exactos de spi-geni-qcom.c */
+          #define SE_SPI_CPHA              0x224
+          #define SE_SPI_LOOPBACK          0x22C
+          #define SE_SPI_CPOL              0x230
+          #define SE_SPI_DEMUX_OUTPUT_INV  0x24C
+          #define SE_SPI_DEMUX_SEL         0x250
+          #define SE_SPI_TX_TRANS_LEN      0x268
+          #define SE_SPI_RX_TRANS_LEN      0x26C
+          #define SE_SPI_WORD_LEN          0x288
+          #define SE_SPI_PRE_POST_CMD_DLY  0x274
+
           NTSTATUS GeniSpiInit(PGENI_I2C Bus, ULONGLONG SeBase)
           {
               NTSTATUS status;
@@ -85,12 +96,13 @@ jobs:
               GeniConfigPacking(Bus);
 
               /* SPI Mode 0 (CPOL=0, CPHA=0), ~4.8 MHz desde 19.2 MHz XO (div=4) */
-              MmioWrite32(&Bus->Se, 0x25C, 0); /* SE_SPI_CPHA */
-              MmioWrite32(&Bus->Se, 0x268, 0); /* SE_SPI_CPOL */
-              MmioWrite32(&Bus->Se, 0x274, 0); /* SE_SPI_DEMUX_SEL = CS0 */
-              MmioWrite32(&Bus->Se, 0x27C, 1); /* SE_SPI_DEMUX_OUTPUT_INV */
-              MmioWrite32(&Bus->Se, 0x28C, 0); /* SE_SPI_PRE_POST_CMD_DLY */
-              MmioWrite32(&Bus->Se, 0x290, (4u << 5)); /* 8 bits por palabra: (8 - 4) << 5 */
+              MmioWrite32(&Bus->Se, SE_SPI_CPHA, 0);
+              MmioWrite32(&Bus->Se, SE_SPI_LOOPBACK, 0);
+              MmioWrite32(&Bus->Se, SE_SPI_CPOL, 0);
+              MmioWrite32(&Bus->Se, SE_SPI_DEMUX_SEL, 0);
+              MmioWrite32(&Bus->Se, SE_SPI_DEMUX_OUTPUT_INV, 1);
+              MmioWrite32(&Bus->Se, SE_SPI_PRE_POST_CMD_DLY, 0);
+              MmioWrite32(&Bus->Se, SE_SPI_WORD_LEN, (4u << 5)); /* 8 bits */
               MmioWrite32(&Bus->Se, SE_GENI_CLK_SEL, 0);
               MmioWrite32(&Bus->Se, GENI_SER_M_CLK_CFG, (4u << 4) | 1u);
               return STATUS_SUCCESS;
@@ -103,8 +115,8 @@ jobs:
               KeStallExecutionProcessor(2);
 
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-              MmioWrite32(&Bus->Se, SE_I2C_TX_TRANS_LEN, Len);
-              MmioWrite32(&Bus->Se, SE_I2C_RX_TRANS_LEN, Len);
+              MmioWrite32(&Bus->Se, SE_SPI_TX_TRANS_LEN, Len);
+              MmioWrite32(&Bus->Se, SE_SPI_RX_TRANS_LEN, Len);
               MmioWrite32(&Bus->Se, SE_GENI_M_CMD0, (3u << M_OPCODE_SHIFT));
 
               while ((txDone < Len || rxDone < Len) && spins++ < 5000) {

@@ -1,0 +1,70 @@
+name: Build FogButtons (Power, Vol-, Vol+ GPIO96)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-buttons:
+    runs-on: windows-2022
+    steps:
+      - name: Descargar topaz-woa
+        uses: actions/checkout@v4
+        with:
+          repository: MakrSas/topaz-woa
+
+      - name: Adaptar Vol+ a GPIO 96 (TLMM_WEST) en Redmi 10C
+        shell: pwsh
+        run: |
+          $c = Get-Content drivers\TopazButtons\driver.c -Raw
+          $c = $c -replace 'volatile UCHAR\s+\*GpioObs;', 'volatile UCHAR *GpioObs; volatile UCHAR *TlmmVolUp;'
+          $c = $c -replace 'ctx->GpioObs != NULL && NT_SUCCESS\(ObsRead\(ctx->GpioObs, GPIO_RT_STS, &lvl\)\)', '(ctx->TlmmVolUp != NULL && ((lvl = (UCHAR)(READ_REGISTER_ULONG((volatile ULONG *)(ctx->TlmmVolUp + 4)) & 1u)), TRUE))'
+          $c = $c -replace 'if \(Ctx->GpioObs != NULL\) \{\s*MmUnmapIoSpace\(\(PVOID\)Ctx->GpioObs, SPMI_OBS_STRIDE\);\s*Ctx->GpioObs = NULL;\s*\}', @'
+          if (Ctx->GpioObs != NULL) { MmUnmapIoSpace((PVOID)Ctx->GpioObs, SPMI_OBS_STRIDE); Ctx->GpioObs = NULL; }
+          if (Ctx->TlmmVolUp != NULL) { MmUnmapIoSpace((PVOID)Ctx->TlmmVolUp, 0x1000); Ctx->TlmmVolUp = NULL; }
+          '@
+          $c = $c -replace 'Ctx->HwReady = TRUE;', @'
+          {
+              PHYSICAL_ADDRESS tpa;
+              tpa.QuadPart = 0x00560000LL; /* TLMM_WEST (0x500000) + 0x1000 * 96 */
+              Ctx->TlmmVolUp = (volatile UCHAR *)MmMapIoSpaceEx(tpa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+              if (Ctx->TlmmVolUp != NULL) {
+                  WRITE_REGISTER_ULONG((volatile ULONG *)Ctx->TlmmVolUp, 0x03); /* func=0 (GPIO), pull-up=3, input */
+                  Ctx->VolUpSeenHigh = (READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TlmmVolUp + 4)) & 1u) != 0;
+                  LogPrint("Vol+ TLMM GPIO96 mapped, level=%u\n", Ctx->VolUpSeenHigh ? 1 : 0);
+              }
+          }
+          Ctx->HwReady = TRUE;
+          '@
+          Set-Content drivers\TopazButtons\driver.c $c -NoNewline
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Compilar TopazButtons (ARM64 Release)
+        run: |
+          msbuild drivers\TopazButtons\TopazButtons.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:ApiValidator_Enable=false /m /v:minimal
+          if ($LASTEXITCODE) { throw "TopazButtons build failed" }
+
+      - name: Empaquetar y firmar (Test-Signing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $kits = "C:\Program Files (x86)\Windows Kits\10"
+          $ver  = "10.0.26100.0"
+          $bin  = "$kits\bin\$ver"
+          $inf2cat = Get-ChildItem "$kits\bin" -Recurse -Filter Inf2Cat.exe | Select-Object -First 1
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=fog-buttons test signing" -CertStoreLocation Cert:\CurrentUser\My -NotBefore (Get-Date "2015-01-01") -NotAfter (Get-Date "2045-01-01")
+
+          $out = "out\TopazButtons"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "drivers\TopazButtons\ARM64\Release\TopazButtons.sys" $out
+          Copy-Item "drivers\TopazButtons\TopazButtons.inf" $out
+          Export-Certificate -Cert $cert -FilePath "$out\fog-buttons-test.cer" | Out-Null
+
+          & "$bin\x64\stampinf.exe" -f "$out\TopazButtons.inf" -d "*" -a "arm64" -v "0.1.${{ github.run_number }}.0" -k "1.15"
+          & $inf2cat.FullName /driver:"$((Resolve-Path $out).Path)" /os:10_NI_ARM64 /uselocaltime
+          & "$bin\x64\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint /s My "$out\TopazButtons.sys" "$out\TopazButtons.cat"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FogButtons-arm64
+          path: out/TopazButtons

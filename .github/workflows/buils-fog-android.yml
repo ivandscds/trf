@@ -16,6 +16,7 @@ jobs:
         shell: pwsh
         run: |
           $pas = Get-Content drivers\TopazAudio\Pas.c -Raw
+          $pas = $pas -replace '0x53800000u', '0x52200000u'
           $pas = $pas -replace '0x02300000u', '0x02E00000u'
           Set-Content drivers\TopazAudio\Pas.c $pas -NoNewline
           $amp = Get-Content drivers\TopazAudio\amp.c -Raw

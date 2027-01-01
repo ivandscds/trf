@@ -62,9 +62,9 @@ jobs:
           #define SE_SPI_CPOL              0x230
           #define SE_SPI_DEMUX_OUTPUT_INV  0x24C
           #define SE_SPI_DEMUX_SEL         0x250
-          #define SE_SPI_TX_TRANS_LEN      0x268
-          #define SE_SPI_RX_TRANS_LEN      0x26C
-          #define SE_SPI_WORD_LEN          0x288
+          #define SE_SPI_WORD_LEN          0x268
+          #define SE_SPI_TX_TRANS_LEN      0x26C
+          #define SE_SPI_RX_TRANS_LEN      0x270
           #define SE_SPI_PRE_POST_CMD_DLY  0x274
 
           NTSTATUS GeniSpiInit(PGENI_I2C Bus, ULONGLONG SeBase)
@@ -119,29 +119,34 @@ jobs:
 
           NTSTATUS GeniSpiXfer(PGENI_I2C Bus, PTLMM_PIN Cs, const UCHAR *Tx, UCHAR *Rx, ULONG Len)
           {
-              ULONG txDone = 0, rxDone = 0, i, st = 0, spins = 0;
-              TlmmSetOutput(Cs, FALSE);
-              KeStallExecutionProcessor(2);
+              ULONG done = 0, i, st = 0, spins = 0;
+              BOOLEAN isRx = (Rx != NULL && Tx == NULL);
+              ULONG op = isRx ? 2u : 1u; /* 1 = SPI_TX_ONLY, 2 = SPI_RX_ONLY */
+              UNREFERENCED_PARAMETER(Cs);
 
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
-              MmioWrite32(&Bus->Se, 0x26C, Len); /* SE_SPI_TX_TRANS_LEN */
-              MmioWrite32(&Bus->Se, 0x270, Len); /* SE_SPI_RX_TRANS_LEN */
-              MmioWrite32(&Bus->Se, SE_GENI_M_CMD0, (3u << M_OPCODE_SHIFT)); /* SPI_FULL_DUPLEX */
+              if (isRx) {
+                  MmioWrite32(&Bus->Se, 0x270, Len); /* SE_SPI_RX_TRANS_LEN */
+              } else {
+                  MmioWrite32(&Bus->Se, 0x26C, Len); /* SE_SPI_TX_TRANS_LEN */
+              }
+              MmioWrite32(&Bus->Se, SE_GENI_M_CMD0, (op << M_OPCODE_SHIFT));
 
-              while ((txDone < Len || rxDone < Len) && spins++ < 5000) {
-                  if (txDone < Len && (MmioRead32(&Bus->Se, SE_GENI_TX_FIFO_STATUS) & TX_FIFO_WC_MASK) < Bus->TxDepth) {
-                      ULONG word = 0, n = min(4u, Len - txDone);
-                      if (Tx != NULL) RtlCopyMemory(&word, Tx + txDone, n);
-                      MmioWrite32(&Bus->Se, SE_GENI_TX_FIFOn, word);
-                      txDone += n;
-                  }
-                  if (rxDone < Len) {
+              while (done < Len && spins++ < 5000) {
+                  if (!isRx) {
+                      if ((MmioRead32(&Bus->Se, SE_GENI_TX_FIFO_STATUS) & TX_FIFO_WC_MASK) < Bus->TxDepth) {
+                          ULONG word = 0, n = min(4u, Len - done);
+                          if (Tx != NULL) RtlCopyMemory(&word, Tx + done, n);
+                          MmioWrite32(&Bus->Se, SE_GENI_TX_FIFOn, word);
+                          done += n;
+                      }
+                  } else {
                       ULONG words = MmioRead32(&Bus->Se, SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MASK;
-                      while (words-- && rxDone < Len) {
+                      while (words-- && done < Len) {
                           ULONG word = MmioRead32(&Bus->Se, SE_GENI_RX_FIFOn);
-                          ULONG n = min(4u, Len - rxDone);
-                          if (Rx != NULL) RtlCopyMemory(Rx + rxDone, &word, n);
-                          rxDone += n;
+                          ULONG n = min(4u, Len - done);
+                          RtlCopyMemory(Rx + done, &word, n);
+                          done += n;
                       }
                   }
                   st = MmioRead32(&Bus->Se, SE_GENI_M_IRQ_STATUS);
@@ -152,12 +157,15 @@ jobs:
                   st = MmioRead32(&Bus->Se, SE_GENI_M_IRQ_STATUS);
                   KeStallExecutionProcessor(1);
               }
+              if ((st & M_CMD_DONE_EN) == 0 && Bus->LastIrqStatus != st) {
+                  LogPrint("GENI SPI fail: op=%u irq=%08x done=%u/%u status=%08x\n",
+                           op, st, done, Len, MmioRead32(&Bus->Se, SE_GENI_STATUS));
+              }
               Bus->LastIrqStatus = st;
               MmioWrite32(&Bus->Se, SE_GENI_M_IRQ_CLEAR, st);
-              KeStallExecutionProcessor(2);
-              TlmmSetOutput(Cs, TRUE);
               return (st & M_CMD_DONE_EN) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
           }
+
           '@
           Add-Content drivers\TopazTouch\hwio.c $hwioAdd -NoNewline
           $touch = @'
@@ -253,14 +261,24 @@ jobs:
 
           static NTSTATUS NvtSpiRead(PDEVICE_CONTEXT Ctx, UCHAR Reg, UCHAR *Out, ULONG Len)
           {
-              UCHAR tx[80], rx[80];
+              UCHAR hdr[2] = { (UCHAR)(0x80 | Reg), 0x00 };
               NTSTATUS st;
-              if (Len + 2 > sizeof(tx)) return STATUS_BUFFER_TOO_SMALL;
-              RtlZeroMemory(tx, Len + 2);
-              tx[0] = (UCHAR)(0x80 | Reg);
-              tx[1] = 0x00;
-              st = GeniSpiXfer(&Ctx->Bus, &Ctx->PinCs, tx, rx, Len + 2);
-              if (NT_SUCCESS(st)) RtlCopyMemory(Out, rx + 2, Len);
+              /* Mantener CS activo entre TX y RX usando M_CMD_PARAM bit 2 (FRAGMENTATION = 1 << 2) */
+              MmioWrite32(&Ctx->Bus.Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFF);
+              MmioWrite32(&Ctx->Bus.Se, 0x26C, 2);
+              MmioWrite32(&Ctx->Bus.Se, SE_GENI_M_CMD0, (1u << M_OPCODE_SHIFT) | (1u << 2));
+              {
+                  ULONG w = (ULONG)hdr[0] | ((ULONG)hdr[1] << 8), k, s = 0;
+                  MmioWrite32(&Ctx->Bus.Se, SE_GENI_TX_FIFOn, w);
+                  for (k = 0; k < 2000; k++) {
+                      s = MmioRead32(&Ctx->Bus.Se, SE_GENI_M_IRQ_STATUS);
+                      if (s & M_CMD_DONE_EN) break;
+                      KeStallExecutionProcessor(1);
+                  }
+                  MmioWrite32(&Ctx->Bus.Se, SE_GENI_M_IRQ_CLEAR, s);
+                  if ((s & M_CMD_DONE_EN) == 0) return STATUS_IO_TIMEOUT;
+              }
+              st = GeniSpiXfer(&Ctx->Bus, &Ctx->PinCs, NULL, Out, Len);
               return st;
           }
 
@@ -341,8 +359,7 @@ jobs:
               TlmmConfig(&Ctx->PinMiso, 1, TLMM_PULL_NONE, 4, FALSE);
               TlmmConfig(&Ctx->PinMosi, 1, TLMM_PULL_NONE, 4, FALSE);
               TlmmConfig(&Ctx->PinClk, 1, TLMM_PULL_NONE, 4, FALSE);
-              TlmmSetOutput(&Ctx->PinCs, TRUE);
-              TlmmConfig(&Ctx->PinCs, 0, TLMM_PULL_UP, 4, TRUE);
+              TlmmConfig(&Ctx->PinCs, 1, TLMM_PULL_NONE, 4, FALSE);
               TlmmConfig(&Ctx->PinIrq, 0, TLMM_PULL_UP, 8, FALSE);
 
               GccEnableQup0Se0();

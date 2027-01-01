@@ -18,6 +18,9 @@ jobs:
           $pas = Get-Content drivers\TopazAudio\Pas.c -Raw
           $pas = $pas -replace '0x53800000u', '0x52200000u'
           $pas = $pas -replace '0x02300000u', '0x02E00000u'
+          $pas = $pas -replace 'if \(hashIdx == MAX_UINT32 \|\| minAddr < ADSP_CARVE_PA \|\| maxAddr > ADSP_CARVE_PA \+ ADSP_CARVE_SIZE\)', 'if (hashIdx == MAX_UINT32 || (maxAddr - minAddr) > ADSP_CARVE_SIZE)'
+          $pas = $pas -replace 'Scm \(SCM_FN \(SCM_SVC_PIL, PIL_MEM_SETUP\), SCM_ARGS \(3\), ADSP_PAS_ID, minAddr,', 'Scm (SCM_FN (SCM_SVC_PIL, PIL_MEM_SETUP), SCM_ARGS (3), ADSP_PAS_ID, ADSP_CARVE_PA,'
+          $pas = $pas -replace 'dst = MapPhys \(ph\[i\]\.p_paddr, ph\[i\]\.p_memsz, TRUE\);', 'dst = MapPhys (ADSP_CARVE_PA + (ph[i].p_paddr - minAddr), ph[i].p_memsz, TRUE);'
           Set-Content drivers\TopazAudio\Pas.c $pas -NoNewline
           $amp = Get-Content drivers\TopazAudio\amp.c -Raw
           $busInit = @'

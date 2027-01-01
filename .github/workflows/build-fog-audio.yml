@@ -1,4 +1,4 @@
-name: Build FogAudio (TopazAudio + TopazSpeaker)
+name: Build FogAudio Safe Probe (ADSP 0x53800000 + ReadOnly AmpProbe)
 
 on:
   workflow_dispatch:
@@ -12,18 +12,20 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Adaptar QUP0_SE1 I2C y amplificador fs16xx (0x34) para Redmi 10C
+      - name: Configurar ADSP en 0x53800000 (0x02E00000) y AmpProbe de solo lectura
         shell: pwsh
         run: |
           $pas = Get-Content drivers\TopazAudio\Pas.c -Raw
-          $pas = $pas -replace '0x53800000u', '0x52200000u'
-          $pas = $pas -replace '0x02300000u', '0x01C00000u'
-          $pas = $pas -replace 'if \(hashIdx == MAX_UINT32 \|\| minAddr < ADSP_CARVE_PA \|\| maxAddr > ADSP_CARVE_PA \+ ADSP_CARVE_SIZE\)', 'if (hashIdx == MAX_UINT32)'
-          $pas = $pas -replace 'Scm \(SCM_FN \(SCM_SVC_PIL, PIL_MEM_SETUP\), SCM_ARGS \(3\), ADSP_PAS_ID, minAddr,\s*ALIGN_VALUE \(maxAddr - minAddr, SIZE_4KB\), &res\);', 'Scm (SCM_FN (SCM_SVC_PIL, PIL_MEM_SETUP), SCM_ARGS (3), ADSP_PAS_ID, ADSP_CARVE_PA, ADSP_CARVE_SIZE, &res);'
+          $pas = $pas -replace '0x02300000u', '0x02E00000u'
           $pas = $pas -replace 'Out \("  PAS mem_setup: ret=%lx res=%lx\\r\\n", \(UINT64\)st, \(UINT64\)res\);', 'Out ("  PAS mem_setup: ret=%lx res=%lx\r\n", (UINT64)st, (UINT64)res); if (st != 0 || res != 0) { s = EFI_SECURITY_VIOLATION; goto done; }'
-          $pas = $pas -replace 'dst = MapPhys \(ph\[i\]\.p_paddr, ph\[i\]\.p_memsz, TRUE\);', 'dst = MapPhys (ADSP_CARVE_PA + (ph[i].p_paddr - minAddr), ph[i].p_memsz, TRUE);'
           Set-Content drivers\TopazAudio\Pas.c $pas -NoNewline
+
+          $drv = Get-Content drivers\TopazAudio\driver.c -Raw
+          $drv = $drv -replace 'if \(FileExists \(L"\\\\\?\?\\\\C:\\\\topaz\\\\amp\.probe"\)\)', 'if (TRUE)'
+          Set-Content drivers\TopazAudio\driver.c $drv -NoNewline
+
           $amp = Get-Content drivers\TopazAudio\amp.c -Raw
+          $amp = $amp -replace '\{ 0x59, "aw87xxx \(Awinic\), chip id reg 0x00", 0x00, 1 \},', '{ 0x58, "aw87xxx/aw882xx (0x58), reg 0x00", 0x00, 1 }, { 0x59, "aw87xxx (0x59), reg 0x00", 0x00, 1 },'
           $busInit = @'
           STATIC BOOLEAN BusOpen(BOOLEAN Log)
           {
@@ -39,8 +41,8 @@ jobs:
               UINTN gcc = (UINTN)MapPhys (0x01400000u, 0x80000, FALSE);
               UINTN tlmm = (UINTN)MapPhys (0x00500000u, 0x10000, FALSE);
               if (tlmm != 0) {
-                MmioWrite32 (tlmm + 0x4000, (1u << 2) | (1u << 6)); /* GPIO 4 func 1 (qup1) */
-                MmioWrite32 (tlmm + 0x5000, (1u << 2) | (1u << 6)); /* GPIO 5 func 1 (qup1) */
+                MmioWrite32 (tlmm + 0x4000, (1u << 2) | (1u << 6));
+                MmioWrite32 (tlmm + 0x5000, (1u << 2) | (1u << 6));
                 MmUnmapIoSpace ((PVOID)tlmm, 0x10000);
               }
               if (gcc != 0) {
@@ -54,7 +56,7 @@ jobs:
               SE_WR (0x25C, 1);
               SE_WR (0x224, 0x01010101);
               SE_WR (0x228, 0x01010101);
-              SE_WR (0x260, (12u << 16) | (18u << 8) | 18u);
+              SE_WR (0x260, (12u << 16) | (18u << 8) | (18u << 8));
               SE_WR (SE_GENI_CLK_SEL, 0);
               SE_WR (GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
               mclk = SE_RD (GENI_SER_M_CLK_CFG);
@@ -70,57 +72,12 @@ jobs:
           $amp = $amp -replace '(?s)STATIC BOOLEAN BusOpen\(BOOLEAN Log\).*?return \(\(fw >> 8\) & 0xFF\) == 3 && \(mclk & 1\) != 0;\s*\}', $busInit
           Set-Content drivers\TopazAudio\amp.c $amp -NoNewline
 
-          $hw = Get-Content drivers\TopazSpeaker\hw.c -Raw
-          $ampOnNew = @'
-          static VOID AmpOn(BOOLEAN On)
-          {
-              static const UCHAR regs[][2] = { { 1, 0x7c }, { 2, 0x21 }, { 5, 0x01 }, { 3, 0x30 }, { 4, 0xc5 },
-                                               { 6, 0x48 }, { 7, 0x5d }, { 8, 0x8a }, { 9, 0x0e }, { 10, 0xa4 } };
-              ULONG i;
-              NTSTATUS status = STATUS_SUCCESS;
-
-              /* Intentar primero FourSemi fs16xx en 0x34 (Redmi 10C) */
-              if (On) {
-                  status = TaI2cWrite(0x34, 0x09, 0x00);
-                  if (NT_SUCCESS(status)) {
-                      TaI2cWrite(0x34, 0x0B, 0x80);
-                      LogPrint("amp fs16xx (0x34) on: %08x\r\n", status);
-                      return;
-                  }
-              } else {
-                  status = TaI2cWrite(0x34, 0x09, 0x01);
-                  if (NT_SUCCESS(status)) {
-                      LogPrint("amp fs16xx (0x34) off: %08x\r\n", status);
-                      return;
-                  }
-              }
-
-              /* Fallback a sia8159 en 0x2b */
-              status = STATUS_SUCCESS;
-              if (On && !g_AmpInit) {
-                  for (i = 0; i < ARRAYSIZE(regs) && NT_SUCCESS(status); i++) {
-                      status = TaI2cWrite(0x2b, regs[i][0], regs[i][1]);
-                  }
-                  g_AmpInit = NT_SUCCESS(status);
-              } else if (On) {
-                  status = TaI2cWrite(0x2b, 5, 1);
-              } else {
-                  status = TaI2cWrite(0x2b, 5, 0);
-              }
-              LogPrint("amp sia8159 (0x2b) %s: %08x\r\n", On ? "on" : "off", status);
-          }
-          '@
-          $hw = $hw -replace '(?s)static VOID AmpOn\(BOOLEAN On\).*?LogPrint\("amp %s: %08x\\r\\n", On \? "on" : "off", status\);\s*\}', $ampOnNew
-          Set-Content drivers\TopazSpeaker\hw.c $hw -NoNewline
-
       - uses: microsoft/setup-msbuild@v2
 
-      - name: Compilar TopazAudio y TopazSpeaker (ARM64 Release)
+      - name: Compilar TopazAudio (ARM64 Release)
         run: |
           msbuild drivers\TopazAudio\TopazAudio.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:ApiValidator_Enable=false /m /v:minimal
           if ($LASTEXITCODE) { throw "TopazAudio build failed" }
-          msbuild drivers\TopazSpeaker\TopazSpeaker.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:ApiValidator_Enable=false /m /v:minimal
-          if ($LASTEXITCODE) { throw "TopazSpeaker build failed" }
 
       - name: Empaquetar y firmar (Test-Signing)
         shell: pwsh
@@ -132,22 +89,17 @@ jobs:
           $inf2cat = Get-ChildItem "$kits\bin" -Recurse -Filter Inf2Cat.exe | Select-Object -First 1
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=fog-audio test signing" -CertStoreLocation Cert:\CurrentUser\My -NotBefore (Get-Date "2015-01-01") -NotAfter (Get-Date "2045-01-01")
 
-          foreach ($drv in @(
-            @{ Name = "TopazAudio";   Kmdf = "1.15"; Os = "10_NI_ARM64" },
-            @{ Name = "TopazSpeaker"; Kmdf = "1.31"; Os = "10_VB_ARM64" }
-          )) {
-            $out = "out\$($drv.Name)"
-            New-Item -ItemType Directory -Force $out | Out-Null
-            Copy-Item "drivers\$($drv.Name)\ARM64\Release\$($drv.Name).sys" $out
-            Copy-Item "drivers\$($drv.Name)\$($drv.Name).inf" $out
-            Export-Certificate -Cert $cert -FilePath "$out\fog-audio-test.cer" | Out-Null
+          $out = "out\TopazAudio"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "drivers\TopazAudio\ARM64\Release\TopazAudio.sys" $out
+          Copy-Item "drivers\TopazAudio\TopazAudio.inf" $out
+          Export-Certificate -Cert $cert -FilePath "$out\fog-audio-test.cer" | Out-Null
 
-            & "$bin\x64\stampinf.exe" -f "$out\$($drv.Name).inf" -d "*" -a "arm64" -v "0.1.${{ github.run_number }}.0" -k $drv.Kmdf
-            & $inf2cat.FullName /driver:"$((Resolve-Path $out).Path)" /os:$($drv.Os) /uselocaltime
-            & "$bin\x64\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint /s My "$out\$($drv.Name).sys" "$out\$($drv.Name).cat"
-          }
+          & "$bin\x64\stampinf.exe" -f "$out\TopazAudio.inf" -d "*" -a "arm64" -v "0.1.${{ github.run_number }}.0" -k "1.15"
+          & $inf2cat.FullName /driver:"$((Resolve-Path $out).Path)" /os:10_NI_ARM64 /uselocaltime
+          & "$bin\x64\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint /s My "$out\TopazAudio.sys" "$out\TopazAudio.cat"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FogAudio-arm64
-          path: out
+          name: FogAudioProbe-arm64
+          path: out/TopazAudio

@@ -1,4 +1,4 @@
-name: Build FogBattery (PM6125 VADC Conversion VBAT_SNS)
+name: Build FogBattery (SPMI Owner Check + Read-Only)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Disparar conversion VBAT_SNS (0x83) en PM6125 VADC (0x0031)
+      - name: Verificar dueños EE de APIDs (VADC 0x031, QG 0x248, USB 0x213) sin escribir
         shell: pwsh
         run: |
           $gauge = @'
@@ -21,29 +21,16 @@ jobs:
           #define SPMI_CORE_BASE      0x01C40000ULL
           #define SPMI_CORE_SIZE      0x1100
           #define SPMI_APID_MAP       0x900
+          #define SPMI_OWNER_BASE     0x01C0A700ULL
+          #define SPMI_OWNER_SIZE     0x1000
           #define SPMI_OBSRVR_BASE    0x03E00000ULL
           #define SPMI_OBS_STRIDE     0x80ULL
 
           #define ARB_CMD             0x00
           #define ARB_STATUS          0x08
           #define ARB_RDATA0          0x18
-          #define ARB_WDATA0          0x10
-          #define ARB_DONE            (1u << 0)
-          #define ARB_ERR             (7u << 1)
 
-          static volatile UCHAR *g_VadcObs = NULL;
-
-          static ULONG FindChannel(volatile UCHAR *Core, ULONG Ppid)
-          {
-              ULONG n, v;
-              for (n = 0; n < (SPMI_CORE_SIZE - SPMI_APID_MAP) / 4; n++) {
-                  v = READ_REGISTER_ULONG((volatile ULONG *)(Core + SPMI_APID_MAP + 4 * n));
-                  if (v != 0 && ((v >> 8) & 0xFFF) == Ppid) return n;
-              }
-              return MAXULONG;
-          }
-
-          static volatile UCHAR *MapChannel(ULONG Apid)
+          static volatile UCHAR *MapObs(ULONG Apid)
           {
               PHYSICAL_ADDRESS pa;
               if (Apid > 511) return NULL;
@@ -58,8 +45,8 @@ jobs:
               WRITE_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_CMD), (1u << 27) | ((ULONG)Offset << 4));
               for (i = 0; i < 1000; i++) {
                   st = READ_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_STATUS));
-                  if (st & ARB_DONE) {
-                      if (st & ARB_ERR) return STATUS_DEVICE_PROTOCOL_ERROR;
+                  if (st & 1) {
+                      if (st & 0xE) return STATUS_ACCESS_DENIED;
                       *Value = (UCHAR)READ_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_RDATA0));
                       return STATUS_SUCCESS;
                   }
@@ -68,114 +55,75 @@ jobs:
               return STATUS_IO_TIMEOUT;
           }
 
-          static NTSTATUS ObsWrite(volatile UCHAR *Obs, UCHAR Offset, UCHAR Value)
-          {
-              ULONG i, st;
-              if (Obs == NULL) return STATUS_NOT_FOUND;
-              WRITE_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_WDATA0), Value);
-              WRITE_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_CMD), (0u << 27) | ((ULONG)Offset << 4));
-              for (i = 0; i < 1000; i++) {
-                  st = READ_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_STATUS));
-                  if (st & ARB_DONE) {
-                      if (st & ARB_ERR) return STATUS_DEVICE_PROTOCOL_ERROR;
-                      return STATUS_SUCCESS;
-                  }
-                  KeStallExecutionProcessor(1);
-              }
-              return STATUS_IO_TIMEOUT;
-          }
-
-          static BOOLEAN ReadVadcChannel(UCHAR Ch, PUSHORT RawOut)
-          {
-              UCHAR st = 0, d0 = 0, d1 = 0;
-              ULONG i;
-              if (g_VadcObs == NULL) return FALSE;
-              if (!NT_SUCCESS(ObsWrite(g_VadcObs, 0x44, Ch))) return FALSE;
-              if (!NT_SUCCESS(ObsWrite(g_VadcObs, 0x46, 0x80))) return FALSE;
-              if (!NT_SUCCESS(ObsWrite(g_VadcObs, 0x47, 0x80))) return FALSE;
-              for (i = 0; i < 200; i++) {
-                  KeStallExecutionProcessor(50);
-                  if (NT_SUCCESS(ObsRead(g_VadcObs, 0x08, &st)) && (st & 0x01)) break;
-              }
-              if (!NT_SUCCESS(ObsRead(g_VadcObs, 0x60, &d0))) return FALSE;
-              if (!NT_SUCCESS(ObsRead(g_VadcObs, 0x61, &d1))) return FALSE;
-              *RawOut = ((USHORT)d1 << 8) | d0;
-              return TRUE;
-          }
-
           NTSTATUS BattHwInit(PDEVICE_CONTEXT Ctx)
           {
               PHYSICAL_ADDRESS pa;
-              volatile UCHAR *core;
-              ULONG vadcCh;
-              USHORT raw83 = 0, raw07 = 0;
+              volatile UCHAR *core, *owner;
+              ULONG n, v, ppid, ee;
 
               pa.QuadPart = (LONGLONG)SPMI_CORE_BASE;
               core = (volatile UCHAR *)MmMapIoSpaceEx(pa, SPMI_CORE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-              if (core == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+              pa.QuadPart = (LONGLONG)SPMI_OWNER_BASE;
+              owner = (volatile UCHAR *)MmMapIoSpaceEx(pa, SPMI_OWNER_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
 
-              vadcCh = FindChannel(core, 0x0031);
-              MmUnmapIoSpace((PVOID)core, SPMI_CORE_SIZE);
-
-              LogPrint("FogBattery: VADC (0x0031) ch=%u\n", vadcCh);
-              g_VadcObs = MapChannel(vadcCh);
-
-              if (ReadVadcChannel(0x83, &raw83)) {
-                  LogPrint("VADC ch 0x83 (VBAT_SNS) raw=%04x (%u mV)\n", raw83, (ULONG)(((ULONGLONG)raw83 * 5625ULL) / 65536ULL));
-              } else {
-                  LogPrint("VADC ch 0x83 conversion failed/blocked\n");
+              if (core != NULL && owner != NULL) {
+                  for (n = 0; n < 512; n++) {
+                      v = READ_REGISTER_ULONG((volatile ULONG *)(core + SPMI_APID_MAP + 4 * n));
+                      ppid = (v >> 8) & 0xFFF;
+                      if (ppid == 0x0031 || ppid == 0x0248 || ppid == 0x0213 || ppid == 0x0210 || ppid == 0x0212) {
+                          ee = READ_REGISTER_ULONG((volatile ULONG *)(owner + 4 * n)) & 7;
+                          LogPrint("APID %u (map_pa=%08x): PPID=0x%03x owner_ee=%u (raw=%08x)\n",
+                                   n, 0x01C40900 + 4 * n, ppid, ee, READ_REGISTER_ULONG((volatile ULONG *)(owner + 4 * n)));
+                          if (ee == 0) {
+                              volatile UCHAR *obs = MapObs(n);
+                              if (obs != NULL) {
+                                  UCHAR buf[16] = {0};
+                                  BOOLEAN ok = TRUE;
+                                  for (ULONG k = 0; k < 16; k++) {
+                                      NTSTATUS rs = ObsRead(obs, (UCHAR)k, &buf[k]);
+                                      if (!NT_SUCCESS(rs)) {
+                                          LogPrint("  APID %u reg 0x%02x: error %08x\n", n, k, rs);
+                                          ok = FALSE;
+                                          break;
+                                      }
+                                  }
+                                  if (ok) LogHex("  EE0 obs 00-0f:", buf, 16);
+                                  MmUnmapIoSpace((PVOID)obs, SPMI_OBS_STRIDE);
+                              }
+                          }
+                      }
+                  }
               }
-              if (ReadVadcChannel(0x07, &raw07)) {
-                  LogPrint("VADC ch 0x07 (USBIN) raw=%04x\n", raw07);
-              }
+              if (core != NULL) MmUnmapIoSpace((PVOID)core, SPMI_CORE_SIZE);
+              if (owner != NULL) MmUnmapIoSpace((PVOID)owner, SPMI_OWNER_SIZE);
 
               Ctx->HwReady = TRUE;
               return STATUS_SUCCESS;
           }
+
           VOID BattHwDeinit(PDEVICE_CONTEXT Ctx)
           {
               Ctx->HwReady = FALSE;
-              if (g_VadcObs != NULL) { MmUnmapIoSpace((PVOID)g_VadcObs, SPMI_OBS_STRIDE); g_VadcObs = NULL; }
           }
 
           VOID BattPoll(PDEVICE_CONTEXT Ctx)
           {
               BATT_SNAPSHOT snap;
               KIRQL irql;
-              USHORT raw83 = 0, raw07 = 0;
-              ULONG mv = 3950, pct = 80;
 
+              /* Valores FIJOS de prueba: no reflejan la bateria real */
               RtlZeroMemory(&snap, sizeof(snap));
               snap.Valid = TRUE;
               snap.Present = TRUE;
               snap.FullMah = 5000;
               snap.TempTenthsC = 280;
-
-              if (ReadVadcChannel(0x83, &raw83)) {
-                  ULONG calcMv = (ULONG)(((ULONGLONG)raw83 * 5625ULL) / 65536ULL);
-                  if (calcMv >= 2800 && calcMv <= 4500) {
-                      mv = calcMv;
-                      pct = (mv <= 3400) ? 1 : (mv >= 4350) ? 100 : ((mv - 3400) * 100 / 950);
-                  }
-              }
-              if (ReadVadcChannel(0x07, &raw07)) {
-                  ULONG usbMv = (ULONG)(((ULONGLONG)raw07 * 18750ULL) / 65536ULL);
-                  snap.OnLine = (usbMv > 4000);
-                  snap.Charging = snap.OnLine && (pct < 100);
-              }
-
-              snap.SocTenths = pct * 10;
-              snap.VoltageMv = mv;
-              snap.CurrentMa = snap.Charging ? 1200 : -450;
+              snap.SocTenths = 800;
+              snap.VoltageMv = 3950;
+              snap.CurrentMa = -450;
 
               KeAcquireSpinLock(&Ctx->SnapLock, &irql);
               Ctx->Snap = snap;
               KeReleaseSpinLock(&Ctx->SnapLock, irql);
-
-              if (Ctx->Polls < 3 || (Ctx->Polls % 30) == 0) {
-                  LogPrint("BattPoll #%u: pct=%u%% mv=%u mV onLine=%u (raw83=%04x raw07=%04x)\n",
-                           Ctx->Polls, pct, mv, snap.OnLine, raw83, raw07);
-              }
               Ctx->Polls++;
           }
 

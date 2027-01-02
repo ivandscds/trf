@@ -1,4 +1,4 @@
-name: Build FogAudio APR + AW87390 Probe
+name: Build FogAudio APRv2 (AVCS_GET_VERSIONS)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Configurar ADSP 0x53800000 + APRv2 (Glink + Gpr) + Probe AW87390 (0x58)
+      - name: Configurar ADSP 0x53800000 + Cabecera APRv2 exacta
         shell: pwsh
         run: |
           $pas = Get-Content drivers\TopazAudio\Pas.c -Raw
@@ -34,11 +34,11 @@ jobs:
             UNREFERENCED_PARAMETER(DestPort); UNREFERENCED_PARAMETER(Opcode);
             if (Len > 64) return;
             ZeroMem (buf, sizeof (buf));
-            w[0] = (0u) | (5u << 4) | (1u << 8) | ((20u + Len) << 16);
-            w[1] = (0x03u) | (0x03u << 8) | (0x0001u << 16); /* src_domain=3(APPS), src_svc=3(CORE) */
-            w[2] = (0x02u) | (0x03u << 8) | (0x0000u << 16); /* dst_domain=2(ADSP), dst_svc=3(CORE) */
+            w[0] = 0x0250u | ((20u + Len) << 16);            /* hdr_field=0x0250 (SEQ_CMD), pkt_size=20+Len */
+            w[1] = (0x05u) | (0x03u << 8) | (0x0001u << 16); /* src_domain=5(APPS), src_svc=3(CORE), src_port=1 */
+            w[2] = (0x04u) | (0x03u << 8) | (0x0000u << 16); /* dst_domain=4(ADSP), dst_svc=3(CORE), dst_port=0 */
             w[3] = mToken++;
-            w[4] = 0x00010002u;                              /* APRV2_IBASIC_CMD_GET_APRV */
+            w[4] = 0x00012905u;                              /* AVCS_GET_VERSIONS */
             if (Len > 0 && Payload != NULL) CopyMem (buf + 20, Payload, Len);
             GlinkSend (CHAN, buf, 20 + Len);
           }
@@ -60,59 +60,6 @@ jobs:
           '@
           $gpr = $gpr -replace '(?s)STATIC VOID GprSend\(.*?BOOLEAN GprIsUp\(VOID\)', ($aprFuncs + "`r`n`r`nBOOLEAN GprIsUp(VOID)")
           Set-Content drivers\TopazAudio\Gpr.c $gpr -NoNewline
-
-          $drv = Get-Content drivers\TopazAudio\driver.c -Raw
-          $drv = $drv -replace 'GprIsUp \(\) && ', ''
-          Set-Content drivers\TopazAudio\driver.c $drv -NoNewline
-
-          $amp = Get-Content drivers\TopazAudio\amp.c -Raw
-          $amp = $amp -replace '\{ 0x34, "fs16xx \(FourSemi\), id reg 0x03", 0x03, 2 \},', '{ 0x58, "aw87390 (Awinic), chip id reg 0x00", 0x00, 1 },'
-          $amp = $amp -replace '(?s)STATIC BOOLEAN WaitQuiet\(BOOLEAN \*Seen\).*?return FALSE;\s*\}\s*\}', 'STATIC BOOLEAN WaitQuiet(BOOLEAN *Seen) { *Seen = FALSE; return TRUE; }'
-          $busInit = @'
-          STATIC BOOLEAN BusOpen(BOOLEAN Log)
-          {
-            UINT32 fw, mclk;
-            if (mSe == 0) {
-              mSe = (UINTN)MapPhys (QUP0_SE1_PA, SIZE_16KB, FALSE);
-            }
-            if (mSe == 0) {
-              return FALSE;
-            }
-            mclk = SE_RD (GENI_SER_M_CLK_CFG);
-            if ((mclk & 1) == 0) {
-              UINTN gcc = (UINTN)MapPhys (0x01400000u, 0x80000, FALSE);
-              UINTN tlmm = (UINTN)MapPhys (0x00500000u, 0x10000, FALSE);
-              if (tlmm != 0) {
-                MmioWrite32 (tlmm + 0x4000, (1u << 2) | (1u << 6));
-                MmioWrite32 (tlmm + 0x5000, (1u << 2) | (1u << 6));
-                MmUnmapIoSpace ((PVOID)tlmm, 0x10000);
-              }
-              if (gcc != 0) {
-                MmioWrite32 (gcc + 0x7900C, MmioRead32 (gcc + 0x7900C) | (1u<<6) | (1u<<7) | (1u<<8) | (1u<<9) | (1u<<11));
-                MmioWrite32 (gcc + 0x1F278, 1);
-                KeStallExecutionProcessor (10);
-                MmUnmapIoSpace ((PVOID)gcc, 0x80000);
-              }
-              SE_WR (0x630, MmioRead32 (mSe + 0x630) | 0x7F);
-              SE_WR (0x634, 0x7F);
-              SE_WR (0x25C, 1);
-              SE_WR (0x224, 0x01010101);
-              SE_WR (0x228, 0x01010101);
-              SE_WR (0x260, (12u << 16) | (18u << 8) | (18u << 8));
-              SE_WR (SE_GENI_CLK_SEL, 0);
-              SE_WR (GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
-              mclk = SE_RD (GENI_SER_M_CLK_CFG);
-            }
-            fw = SE_RD (GENI_FW_REVISION_RO);
-            if (Log) {
-              Out ("  SE1 fw_rev %08x (proto %u) clk_sel %x m_clk_cfg %x status %08x\r\n", fw, (fw >> 8) & 0xFF,
-                   SE_RD (SE_GENI_CLK_SEL), mclk, SE_RD (SE_GENI_STATUS));
-            }
-            return ((fw >> 8) & 0xFF) == 3 && (mclk & 1) != 0;
-          }
-          '@
-          $amp = $amp -replace '(?s)STATIC BOOLEAN BusOpen\(BOOLEAN Log\).*?return \(\(fw >> 8\) & 0xFF\) == 3 && \(mclk & 1\) != 0;\s*\}', $busInit
-          Set-Content drivers\TopazAudio\amp.c $amp -NoNewline
 
       - uses: microsoft/setup-msbuild@v2
 
@@ -143,5 +90,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FogAudioProbe-arm64
+          name: FogAudioAPR-arm64
           path: out/TopazAudio

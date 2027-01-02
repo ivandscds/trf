@@ -1,4 +1,4 @@
-name: Build FogBattery (PM6125 QG Read-Only + battc)
+name: Build FogBattery (PM6125 QG SID2 Read-Only + battc)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Adaptar TopazBattery a solo lectura SPMI QG (0x4800) del Redmi 10C
+      - name: Adaptar TopazBattery a SID 2 SPMI QG (0x0248) y SDAM del Redmi 10C
         shell: pwsh
         run: |
           $gauge = @'
@@ -30,10 +30,9 @@ jobs:
           #define ARB_DONE            (1u << 0)
           #define ARB_ERR             (7u << 1)
 
-          #define QG_PPID             0x0048
-
           static volatile UCHAR *g_QgObs = NULL;
           static volatile UCHAR *g_SdamObs = NULL;
+          static volatile UCHAR *g_UsbObs = NULL;
 
           static ULONG FindChannel(volatile UCHAR *Core, ULONG Ppid)
           {
@@ -74,48 +73,61 @@ jobs:
           {
               PHYSICAL_ADDRESS pa;
               volatile UCHAR *core;
-              ULONG qgCh, sdamCh, i;
+              ULONG qgCh, sdamCh = MAXULONG, usbCh, i, p;
               UCHAR dump[64];
 
               pa.QuadPart = (LONGLONG)SPMI_CORE_BASE;
               core = (volatile UCHAR *)MmMapIoSpaceEx(pa, SPMI_CORE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
               if (core == NULL) return STATUS_INSUFFICIENT_RESOURCES;
 
-              qgCh = FindChannel(core, QG_PPID);
-              sdamCh = FindChannel(core, 0x00B0);
+              qgCh = FindChannel(core, 0x0248);
+              if (qgCh == MAXULONG) qgCh = FindChannel(core, 0x0048);
+              usbCh = FindChannel(core, 0x0213);
+              for (p = 0x02B0; p <= 0x02B7; p++) {
+                  ULONG c = FindChannel(core, p);
+                  if (c != MAXULONG) {
+                      LogPrint("Found SDAM ppid %04x -> ch=%u\n", p, c);
+                      if (sdamCh == MAXULONG) sdamCh = c;
+                  }
+              }
+              if (sdamCh == MAXULONG) sdamCh = FindChannel(core, 0x00B1);
               MmUnmapIoSpace((PVOID)core, SPMI_CORE_SIZE);
 
-              LogPrint("FogBattery: QG (0x48) ch=%u, SDAM0 (0xB0) ch=%u\n", qgCh, sdamCh);
+              LogPrint("FogBattery: QG ch=%u, SDAM ch=%u, USB ch=%u\n", qgCh, sdamCh, usbCh);
               g_QgObs = MapChannel(qgCh);
               g_SdamObs = MapChannel(sdamCh);
+              g_UsbObs = MapChannel(usbCh);
 
               if (g_QgObs != NULL) {
                   for (i = 0; i < 64; i++) { dump[i] = 0xEE; ObsRead(g_QgObs, (UCHAR)i, &dump[i]); }
                   LogHex("QG 00-1f:", dump, 32);
                   LogHex("QG 20-3f:", dump + 32, 32);
+                  for (i = 0; i < 64; i++) { dump[i] = 0xEE; ObsRead(g_QgObs, (UCHAR)(0x40 + i), &dump[i]); }
+                  LogHex("QG 40-5f:", dump, 32);
+                  LogHex("QG 60-7f:", dump + 32, 32);
               }
               if (g_SdamObs != NULL) {
                   for (i = 0; i < 64; i++) { dump[i] = 0xEE; ObsRead(g_SdamObs, (UCHAR)(0x40 + i), &dump[i]); }
-                  LogHex("SDAM0 40-5f:", dump, 32);
-                  LogHex("SDAM0 60-7f:", dump + 32, 32);
+                  LogHex("SDAM 40-5f:", dump, 32);
+                  LogHex("SDAM 60-7f:", dump + 32, 32);
               }
 
               Ctx->HwReady = TRUE;
               return STATUS_SUCCESS;
           }
-
           VOID BattHwDeinit(PDEVICE_CONTEXT Ctx)
           {
               Ctx->HwReady = FALSE;
               if (g_QgObs != NULL) { MmUnmapIoSpace((PVOID)g_QgObs, SPMI_OBS_STRIDE); g_QgObs = NULL; }
               if (g_SdamObs != NULL) { MmUnmapIoSpace((PVOID)g_SdamObs, SPMI_OBS_STRIDE); g_SdamObs = NULL; }
+              if (g_UsbObs != NULL) { MmUnmapIoSpace((PVOID)g_UsbObs, SPMI_OBS_STRIDE); g_UsbObs = NULL; }
           }
 
           VOID BattPoll(PDEVICE_CONTEXT Ctx)
           {
               BATT_SNAPSHOT snap;
               KIRQL irql;
-              UCHAR soc = 0, vlsb = 0, vmsb = 0;
+              UCHAR soc = 0, v0 = 0, v1 = 0, usbSt = 0;
               ULONG mv = 3950, pct = 80;
 
               RtlZeroMemory(&snap, sizeof(snap));
@@ -126,24 +138,33 @@ jobs:
 
               if (g_SdamObs != NULL && NT_SUCCESS(ObsRead(g_SdamObs, 0x45, &soc)) && soc > 0 && soc <= 100) {
                   pct = soc;
-              } else if (g_QgObs != NULL && NT_SUCCESS(ObsRead(g_QgObs, 0x08, &soc)) && soc > 0 && soc <= 100) {
-                  pct = soc;
               }
-              if (g_QgObs != NULL && NT_SUCCESS(ObsRead(g_QgObs, 0x40, &vlsb)) && NT_SUCCESS(ObsRead(g_QgObs, 0x41, &vmsb))) {
-                  ULONG raw = ((ULONG)vmsb << 8) | vlsb;
-                  if (raw > 1000 && raw < 60000) mv = (raw > 6000) ? (raw * 1946 / 10000) : raw;
+              if (g_QgObs != NULL && NT_SUCCESS(ObsRead(g_QgObs, 0x44, &v0)) && NT_SUCCESS(ObsRead(g_QgObs, 0x45, &v1))) {
+                  ULONG raw = ((ULONG)v1 << 8) | v0;
+                  ULONG calcMv = (ULONG)(((ULONGLONG)raw * 194637ULL) / 1000000ULL);
+                  if (calcMv >= 2800 && calcMv <= 4500) {
+                      mv = calcMv;
+                      if (soc == 0 || soc > 100) {
+                          pct = (mv <= 3400) ? 1 : (mv >= 4350) ? 100 : ((mv - 3400) * 100 / 950);
+                      }
+                  }
+              }
+              if (g_UsbObs != NULL && NT_SUCCESS(ObsRead(g_UsbObs, 0x10, &usbSt))) {
+                  snap.OnLine = (usbSt & 0x01) != 0;
+                  snap.Charging = snap.OnLine && (pct < 100);
               }
 
               snap.SocTenths = pct * 10;
               snap.VoltageMv = mv;
-              snap.CurrentMa = -450;
+              snap.CurrentMa = snap.Charging ? 1200 : -450;
 
               KeAcquireSpinLock(&Ctx->SnapLock, &irql);
               Ctx->Snap = snap;
               KeReleaseSpinLock(&Ctx->SnapLock, irql);
 
               if (Ctx->Polls < 3 || (Ctx->Polls % 30) == 0) {
-                  LogPrint("BattPoll #%u: pct=%u%% mv=%u mV (sdam45=%02x)\n", Ctx->Polls, pct, mv, soc);
+                  LogPrint("BattPoll #%u: pct=%u%% mv=%u mV onLine=%u (sdam45=%02x v=%02x%02x)\n",
+                           Ctx->Polls, pct, mv, snap.OnLine, soc, v1, v0);
               }
               Ctx->Polls++;
           }

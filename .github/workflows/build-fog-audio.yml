@@ -12,13 +12,17 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Configurar ADSP 0x53800000 + APRv2 + Probe AW87390 (0x58)
+      - name: Configurar ADSP 0x53800000 + APRv2 (Glink + Gpr) + Probe AW87390 (0x58)
         shell: pwsh
         run: |
           $pas = Get-Content drivers\TopazAudio\Pas.c -Raw
           $pas = $pas -replace '0x02300000u', '0x02E00000u'
           $pas = $pas -replace 'Out \("  PAS mem_setup: ret=%lx res=%lx\\r\\n", \(UINT64\)st, \(UINT64\)res\);', 'Out ("  PAS mem_setup: ret=%lx res=%lx\r\n", (UINT64)st, (UINT64)res); if (st != 0 || res != 0) { s = EFI_SECURITY_VIOLATION; goto done; }'
           Set-Content drivers\TopazAudio\Pas.c $pas -NoNewline
+
+          $glink = Get-Content drivers\TopazAudio\Glink.c -Raw
+          $glink = $glink -replace '"adsp_apps"', '"apr_audio_svc"'
+          Set-Content drivers\TopazAudio\Glink.c $glink -NoNewline
 
           $gpr = Get-Content drivers\TopazAudio\Gpr.c -Raw
           $gpr = $gpr -replace '"adsp_apps"', '"apr_audio_svc"'

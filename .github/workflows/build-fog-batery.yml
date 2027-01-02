@@ -1,0 +1,200 @@
+name: Build FogBattery (PM6125 QG Read-Only + battc)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-battery:
+    runs-on: windows-2022
+    steps:
+      - name: Descargar topaz-woa
+        uses: actions/checkout@v4
+        with:
+          repository: MakrSas/topaz-woa
+
+      - name: Adaptar TopazBattery a solo lectura SPMI QG (0x4800) del Redmi 10C
+        shell: pwsh
+        run: |
+          $gauge = @'
+          #include "driver.h"
+
+          #define SPMI_CORE_BASE      0x01C40000ULL
+          #define SPMI_CORE_SIZE      0x1100
+          #define SPMI_APID_MAP       0x900
+          #define SPMI_OBSRVR_BASE    0x03E00000ULL
+          #define SPMI_OBS_STRIDE     0x80ULL
+
+          #define ARB_CMD             0x00
+          #define ARB_STATUS          0x08
+          #define ARB_RDATA0          0x18
+          #define ARB_DONE            (1u << 0)
+          #define ARB_ERR             (7u << 1)
+
+          #define QG_PPID             0x0048  /* qcom,qgauge@4800 */
+          #define CHG_PPID            0x0013  /* PM6125 USBIN/CHG status */
+
+          static volatile UCHAR *g_QgObs = NULL;
+          static volatile UCHAR *g_SdamObs = NULL;
+
+          static ULONG FindChannel(volatile UCHAR *Core, ULONG Ppid)
+          {
+              ULONG n, v;
+              for (n = 0; n < (SPMI_CORE_SIZE - SPMI_APID_MAP) / 4; n++) {
+                  v = READ_REGISTER_ULONG((volatile ULONG *)(Core + SPMI_APID_MAP + 4 * n));
+                  if (v != 0 && ((v >> 8) & 0xFFF) == Ppid) return n;
+              }
+              return MAXULONG;
+          }
+
+          static volatile UCHAR *MapChannel(ULONG Apid)
+          {
+              PHYSICAL_ADDRESS pa;
+              if (Apid > 511) return NULL;
+              pa.QuadPart = (LONGLONG)(SPMI_OBSRVR_BASE + Apid * SPMI_OBS_STRIDE);
+              return (volatile UCHAR *)MmMapIoSpaceEx(pa, SPMI_OBS_STRIDE, PAGE_READWRITE | PAGE_NOCACHE);
+          }
+
+          static NTSTATUS ObsRead(volatile UCHAR *Obs, UCHAR Offset, PUCHAR Value)
+          {
+              ULONG i, st;
+              if (Obs == NULL) return STATUS_NOT_FOUND;
+              WRITE_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_CMD), (1u << 27) | ((ULONG)Offset << 4));
+              for (i = 0; i < 1000; i++) {
+                  st = READ_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_STATUS));
+                  if (st & ARB_DONE) {
+                      if (st & ARB_ERR) return STATUS_DEVICE_PROTOCOL_ERROR;
+                      *Value = (UCHAR)READ_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_RDATA0));
+                      return STATUS_SUCCESS;
+                  }
+                  KeStallExecutionProcessor(1);
+              }
+              return STATUS_IO_TIMEOUT;
+          }
+
+          NTSTATUS BattHwInit(PDEVICE_CONTEXT Ctx)
+          {
+              PHYSICAL_ADDRESS pa;
+              volatile UCHAR *core;
+              ULONG qgCh, sdamCh, i;
+              UCHAR dump[64];
+
+              pa.QuadPart = (LONGLONG)SPMI_CORE_BASE;
+              core = (volatile UCHAR *)MmMapIoSpaceEx(pa, SPMI_CORE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+              if (core == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+
+              qgCh = FindChannel(core, QG_PPID);
+              sdamCh = FindChannel(core, 0x00B0); /* SDAM0 */
+              MmUnmapIoSpace((PVOID)core, SPMI_CORE_SIZE);
+
+              LogPrint("FogBattery: QG (0x48) ch=%u, SDAM0 (0xB0) ch=%u\n", qgCh, sdamCh);
+              g_QgObs = MapChannel(qgCh);
+              g_SdamObs = MapChannel(sdamCh);
+
+              if (g_QgObs != NULL) {
+                  for (i = 0; i < 64; i++) { dump[i] = 0xEE; ObsRead(g_QgObs, (UCHAR)i, &dump[i]); }
+                  LogHex("QG 00-1f:", dump, 32);
+                  LogHex("QG 20-3f:", dump + 32, 32);
+              }
+              if (g_SdamObs != NULL) {
+                  for (i = 0; i < 64; i++) { dump[i] = 0xEE; ObsRead(g_SdamObs, (UCHAR)(0x40 + i), &dump[i]); }
+                  LogHex("SDAM0 40-5f:", dump, 32);
+                  LogHex("SDAM0 60-7f:", dump + 32, 32);
+              }
+
+              Ctx->HwReady = TRUE;
+              return STATUS_SUCCESS;
+          }
+
+          VOID BattHwDeinit(PDEVICE_CONTEXT Ctx)
+          {
+              Ctx->HwReady = FALSE;
+              if (g_QgObs != NULL) { MmUnmapIoSpace((PVOID)g_QgObs, SPMI_OBS_STRIDE); g_QgObs = NULL; }
+              if (g_SdamObs != NULL) { MmUnmapIoSpace((PVOID)g_SdamObs, SPMI_OBS_STRIDE); g_SdamObs = NULL; }
+          }
+
+          VOID BattPoll(PDEVICE_CONTEXT Ctx)
+          {
+              BATT_SNAPSHOT snap;
+              KIRQL irql;
+              UCHAR soc = 0, vlsb = 0, vmsb = 0;
+              ULONG mv = 3950, pct = 80;
+
+              RtlZeroMemory(&snap, sizeof(snap));
+              snap.Valid = TRUE;
+              snap.Present = TRUE;
+              snap.FullMah = 5000; /* 5000 mAh Redmi 10C */
+              snap.TempTenthsC = 280;
+
+              if (g_SdamObs != NULL && NT_SUCCESS(ObsRead(g_SdamObs, 0x45, &soc)) && soc > 0 && soc <= 100) {
+                  pct = soc;
+              } else if (g_QgObs != NULL && NT_SUCCESS(ObsRead(g_QgObs, 0x08, &soc)) && soc > 0 && soc <= 100) {
+                  pct = soc;
+              }
+              if (g_QgObs != NULL && NT_SUCCESS(ObsRead(g_QgObs, 0x40, &vlsb)) && NT_SUCCESS(ObsRead(g_QgObs, 0x41, &vmsb))) {
+                  ULONG raw = ((ULONG)vmsb << 8) | vlsb;
+                  if (raw > 1000 && raw < 60000) mv = (raw > 6000) ? (raw * 1946 / 10000) : raw;
+              }
+
+              snap.SocTenths = pct * 10;
+              snap.VoltageMv = mv;
+              snap.CurrentMa = -450;
+
+              KeAcquireSpinLock(&Ctx->SnapLock, &irql);
+              Ctx->Snap = snap;
+              KeReleaseSpinLock(&Ctx->SnapLock, irql);
+
+              if (Ctx->Polls < 3 || (Ctx->Polls % 30) == 0) {
+                  LogPrint("BattPoll #%u: pct=%u%% mv=%u mV (sdam45=%02x)\n", Ctx->Polls, pct, mv, soc);
+              }
+              Ctx->Polls++;
+          }
+
+          VOID BattOtgOff(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
+          VOID BattTcSinkOnly(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
+          VOID PdAttach(PDEVICE_CONTEXT Ctx, UCHAR Cc) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Cc); }
+          VOID PdService(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
+          VOID PdDetach(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
+          PCSTR PdStateName(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); return "OFF"; }
+          VOID LnDump(PDEVICE_CONTEXT Ctx, PCSTR Why) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Why); }
+          BOOLEAN LnReadAdc(PDEVICE_CONTEXT Ctx, PULONG a, PULONG b, PULONG c, PULONG d) { UNREFERENCED_PARAMETER(Ctx); *a=*b=*c=*d=0; return FALSE; }
+          VOID PdPpsTest(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
+          VOID PdLogFlush(VOID) {}
+          BOOLEAN PdSetPps(PDEVICE_CONTEXT Ctx, ULONG a, ULONG b) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(a); UNREFERENCED_PARAMETER(b); return FALSE; }
+          VOID PdSetFixed(PDEVICE_CONTEXT Ctx, PCSTR Why) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Why); }
+          VOID PdWait(PDEVICE_CONTEXT Ctx, ULONG Ms) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Ms); }
+          VOID CpStep(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
+          VOID CpStop(PDEVICE_CONTEXT Ctx, PCSTR Why) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Why); }
+          '@
+          Set-Content drivers\TopazBattery\gauge.c $gauge -NoNewline
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Compilar TopazBattery (ARM64 Release)
+        run: |
+          msbuild drivers\TopazBattery\TopazBattery.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:ApiValidator_Enable=false /m /v:minimal
+          if ($LASTEXITCODE) { throw "TopazBattery build failed" }
+
+      - name: Empaquetar y firmar (Test-Signing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $kits = "C:\Program Files (x86)\Windows Kits\10"
+          $ver  = "10.0.26100.0"
+          $bin  = "$kits\bin\$ver"
+          $inf2cat = Get-ChildItem "$kits\bin" -Recurse -Filter Inf2Cat.exe | Select-Object -First 1
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=fog-battery test signing" -CertStoreLocation Cert:\CurrentUser\My -NotBefore (Get-Date "2015-01-01") -NotAfter (Get-Date "2045-01-01")
+
+          $out = "out\TopazBattery"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "drivers\TopazBattery\ARM64\Release\TopazBattery.sys" $out
+          Copy-Item "drivers\TopazBattery\TopazBattery.inf" $out
+          Export-Certificate -Cert $cert -FilePath "$out\fog-battery-test.cer" | Out-Null
+
+          & "$bin\x64\stampinf.exe" -f "$out\TopazBattery.inf" -d "*" -a "arm64" -v "0.1.${{ github.run_number }}.0" -k "1.15"
+          & $inf2cat.FullName /driver:"$((Resolve-Path $out).Path)" /os:10_NI_ARM64 /uselocaltime
+          & "$bin\x64\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint /s My "$out\TopazBattery.sys" "$out\TopazBattery.cat"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FogBattery-arm64
+          path: out/TopazBattery

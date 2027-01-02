@@ -1,4 +1,4 @@
-name: Build FogAudio APRv2 (AVCS_GET_VERSIONS)
+name: Build FogAudio APRv2 (AVCS_GET_VERSIONS + Intents)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Configurar ADSP 0x53800000 + Cabecera APRv2 exacta
+      - name: Configurar ADSP 0x53800000 + APRv2 + AdvertiseIntents en Glink
         shell: pwsh
         run: |
           $pas = Get-Content drivers\TopazAudio\Pas.c -Raw
@@ -22,6 +22,7 @@ jobs:
 
           $glink = Get-Content drivers\TopazAudio\Glink.c -Raw
           $glink = $glink -replace '"adsp_apps"', '"apr_audio_svc"'
+          $glink = $glink -replace 'SendCmd \(CMD_OPEN_ACK, \(UINT16\)c->Rcid, 0\);\s*if \(c->Rx != NULL && !c->OpenSent\) \{\s*SendOpen \(c\);', "SendCmd (CMD_OPEN_ACK, (UINT16)c->Rcid, 0);`r`n      if (c->Rx != NULL) { AdvertiseIntents (c, 8, 4096); }`r`n      if (c->Rx != NULL && !c->OpenSent) {`r`n        SendOpen (c);"
           Set-Content drivers\TopazAudio\Glink.c $glink -NoNewline
 
           $gpr = Get-Content drivers\TopazAudio\Gpr.c -Raw

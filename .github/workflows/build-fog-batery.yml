@@ -162,6 +162,7 @@ jobs:
           VOID BattPoll(PDEVICE_CONTEXT Ctx)
           {
               static ULONG avg = 0;
+              static ULONG shown = 0, last = 0;
               BATT_SNAPSHOT snap;
               KIRQL irql;
               ULONG mv = AdcReadMv(0x83);
@@ -172,7 +173,14 @@ jobs:
               snap.Valid = (mv != 0);
               snap.Present = TRUE;
               snap.VoltageMv = avg;
-              snap.SocTenths = SocFromMv(avg);
+              /* primer minuto: sigue al promedio; despues solo baja, 1% cada 30 s */
+              if (Ctx->Polls < 30) {
+                  shown = SocFromMv(avg);
+              } else if (Ctx->Polls - last >= 15 && SocFromMv(avg) + 10 <= shown) {
+                  shown -= 10;
+                  last = Ctx->Polls;
+              }
+              snap.SocTenths = shown;
               /* FIJOS: todavia no se miden */
               snap.FullMah = 5000;
               snap.TempTenthsC = 280;
@@ -183,7 +191,7 @@ jobs:
               KeReleaseSpinLock(&Ctx->SnapLock, irql);
 
               if (Ctx->Polls % 15 == 0)
-                  LogPrint("BattPoll: vph=%u mV avg=%u mV soc=%u/10 %%\n", mv, avg, SocFromMv(avg));
+                  LogPrint("BattPoll: vph=%u mV avg=%u mV soc=%u/10 %% shown=%u/10 %%\n", mv, avg, SocFromMv(avg), shown);
               Ctx->Polls++;
           }
 

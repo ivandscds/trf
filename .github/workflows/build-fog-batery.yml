@@ -30,8 +30,7 @@ jobs:
           #define ARB_DONE            (1u << 0)
           #define ARB_ERR             (7u << 1)
 
-          #define QG_PPID             0x0048  /* qcom,qgauge@4800 */
-          #define CHG_PPID            0x0013  /* PM6125 USBIN/CHG status */
+          #define QG_PPID             0x0048
 
           static volatile UCHAR *g_QgObs = NULL;
           static volatile UCHAR *g_SdamObs = NULL;
@@ -83,7 +82,7 @@ jobs:
               if (core == NULL) return STATUS_INSUFFICIENT_RESOURCES;
 
               qgCh = FindChannel(core, QG_PPID);
-              sdamCh = FindChannel(core, 0x00B0); /* SDAM0 */
+              sdamCh = FindChannel(core, 0x00B0);
               MmUnmapIoSpace((PVOID)core, SPMI_CORE_SIZE);
 
               LogPrint("FogBattery: QG (0x48) ch=%u, SDAM0 (0xB0) ch=%u\n", qgCh, sdamCh);
@@ -122,7 +121,7 @@ jobs:
               RtlZeroMemory(&snap, sizeof(snap));
               snap.Valid = TRUE;
               snap.Present = TRUE;
-              snap.FullMah = 5000; /* 5000 mAh Redmi 10C */
+              snap.FullMah = 5000;
               snap.TempTenthsC = 280;
 
               if (g_SdamObs != NULL && NT_SUCCESS(ObsRead(g_SdamObs, 0x45, &soc)) && soc > 0 && soc <= 100) {
@@ -149,21 +148,43 @@ jobs:
               Ctx->Polls++;
           }
 
+          static KSTART_ROUTINE BattPollThread;
+          static VOID BattPollThread(PVOID Context)
+          {
+              PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)Context;
+              LARGE_INTEGER period;
+              period.QuadPart = -10000LL * 2000;
+              BattPoll(ctx);
+              while (KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &period) == STATUS_TIMEOUT) {
+                  BattPoll(ctx);
+              }
+              PsTerminateSystemThread(STATUS_SUCCESS);
+          }
+
+          NTSTATUS BattThreadStart(PDEVICE_CONTEXT Ctx)
+          {
+              NTSTATUS st;
+              KeInitializeEvent(&Ctx->StopEvent, NotificationEvent, FALSE);
+              st = PsCreateSystemThread(&Ctx->ThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL, BattPollThread, Ctx);
+              if (!NT_SUCCESS(st)) return st;
+              st = ObReferenceObjectByHandle(Ctx->ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&Ctx->Thread, NULL);
+              ZwClose(Ctx->ThreadHandle);
+              Ctx->ThreadHandle = NULL;
+              return st;
+          }
+
+          VOID BattThreadStop(PDEVICE_CONTEXT Ctx)
+          {
+              if (Ctx->Thread != NULL) {
+                  KeSetEvent(&Ctx->StopEvent, IO_NO_INCREMENT, FALSE);
+                  KeWaitForSingleObject(Ctx->Thread, Executive, KernelMode, FALSE, NULL);
+                  ObDereferenceObject(Ctx->Thread);
+                  Ctx->Thread = NULL;
+              }
+          }
+
           VOID BattOtgOff(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
           VOID BattTcSinkOnly(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
-          VOID PdAttach(PDEVICE_CONTEXT Ctx, UCHAR Cc) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Cc); }
-          VOID PdService(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
-          VOID PdDetach(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
-          PCSTR PdStateName(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); return "OFF"; }
-          VOID LnDump(PDEVICE_CONTEXT Ctx, PCSTR Why) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Why); }
-          BOOLEAN LnReadAdc(PDEVICE_CONTEXT Ctx, PULONG a, PULONG b, PULONG c, PULONG d) { UNREFERENCED_PARAMETER(Ctx); *a=*b=*c=*d=0; return FALSE; }
-          VOID PdPpsTest(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
-          VOID PdLogFlush(VOID) {}
-          BOOLEAN PdSetPps(PDEVICE_CONTEXT Ctx, ULONG a, ULONG b) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(a); UNREFERENCED_PARAMETER(b); return FALSE; }
-          VOID PdSetFixed(PDEVICE_CONTEXT Ctx, PCSTR Why) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Why); }
-          VOID PdWait(PDEVICE_CONTEXT Ctx, ULONG Ms) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Ms); }
-          VOID CpStep(PDEVICE_CONTEXT Ctx) { UNREFERENCED_PARAMETER(Ctx); }
-          VOID CpStop(PDEVICE_CONTEXT Ctx, PCSTR Why) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Why); }
           '@
           Set-Content drivers\TopazBattery\gauge.c $gauge -NoNewline
 

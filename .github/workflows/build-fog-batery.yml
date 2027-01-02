@@ -1,4 +1,4 @@
-name: Build FogBattery (PM6125 VADC VBAT_SNS Real-Time)
+name: Build FogBattery (PM6125 VADC Conversion VBAT_SNS)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Leer voltaje real VBAT_SNS desde PM6125 VADC (0x0031)
+      - name: Disparar conversion VBAT_SNS (0x83) en PM6125 VADC (0x0031)
         shell: pwsh
         run: |
           $gauge = @'
@@ -27,6 +27,7 @@ jobs:
           #define ARB_CMD             0x00
           #define ARB_STATUS          0x08
           #define ARB_RDATA0          0x18
+          #define ARB_WDATA0          0x10
           #define ARB_DONE            (1u << 0)
           #define ARB_ERR             (7u << 1)
 
@@ -67,12 +68,47 @@ jobs:
               return STATUS_IO_TIMEOUT;
           }
 
+          static NTSTATUS ObsWrite(volatile UCHAR *Obs, UCHAR Offset, UCHAR Value)
+          {
+              ULONG i, st;
+              if (Obs == NULL) return STATUS_NOT_FOUND;
+              WRITE_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_WDATA0), Value);
+              WRITE_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_CMD), (0u << 27) | ((ULONG)Offset << 4));
+              for (i = 0; i < 1000; i++) {
+                  st = READ_REGISTER_ULONG((volatile ULONG *)(Obs + ARB_STATUS));
+                  if (st & ARB_DONE) {
+                      if (st & ARB_ERR) return STATUS_DEVICE_PROTOCOL_ERROR;
+                      return STATUS_SUCCESS;
+                  }
+                  KeStallExecutionProcessor(1);
+              }
+              return STATUS_IO_TIMEOUT;
+          }
+
+          static BOOLEAN ReadVadcChannel(UCHAR Ch, PUSHORT RawOut)
+          {
+              UCHAR st = 0, d0 = 0, d1 = 0;
+              ULONG i;
+              if (g_VadcObs == NULL) return FALSE;
+              if (!NT_SUCCESS(ObsWrite(g_VadcObs, 0x44, Ch))) return FALSE;
+              if (!NT_SUCCESS(ObsWrite(g_VadcObs, 0x46, 0x80))) return FALSE;
+              if (!NT_SUCCESS(ObsWrite(g_VadcObs, 0x47, 0x80))) return FALSE;
+              for (i = 0; i < 200; i++) {
+                  KeStallExecutionProcessor(50);
+                  if (NT_SUCCESS(ObsRead(g_VadcObs, 0x08, &st)) && (st & 0x01)) break;
+              }
+              if (!NT_SUCCESS(ObsRead(g_VadcObs, 0x60, &d0))) return FALSE;
+              if (!NT_SUCCESS(ObsRead(g_VadcObs, 0x61, &d1))) return FALSE;
+              *RawOut = ((USHORT)d1 << 8) | d0;
+              return TRUE;
+          }
+
           NTSTATUS BattHwInit(PDEVICE_CONTEXT Ctx)
           {
               PHYSICAL_ADDRESS pa;
               volatile UCHAR *core;
-              ULONG vadcCh, i;
-              UCHAR dump[64];
+              ULONG vadcCh;
+              USHORT raw83 = 0, raw07 = 0;
 
               pa.QuadPart = (LONGLONG)SPMI_CORE_BASE;
               core = (volatile UCHAR *)MmMapIoSpaceEx(pa, SPMI_CORE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
@@ -84,13 +120,13 @@ jobs:
               LogPrint("FogBattery: VADC (0x0031) ch=%u\n", vadcCh);
               g_VadcObs = MapChannel(vadcCh);
 
-              if (g_VadcObs != NULL) {
-                  for (i = 0; i < 64; i++) { dump[i] = 0xEE; ObsRead(g_VadcObs, (UCHAR)i, &dump[i]); }
-                  LogHex("VADC 00-1f:", dump, 32);
-                  LogHex("VADC 20-3f:", dump + 32, 32);
-                  for (i = 0; i < 64; i++) { dump[i] = 0xEE; ObsRead(g_VadcObs, (UCHAR)(0x40 + i), &dump[i]); }
-                  LogHex("VADC 40-5f:", dump, 32);
-                  LogHex("VADC 60-7f:", dump + 32, 32);
+              if (ReadVadcChannel(0x83, &raw83)) {
+                  LogPrint("VADC ch 0x83 (VBAT_SNS) raw=%04x (%u mV)\n", raw83, (ULONG)(((ULONGLONG)raw83 * 5625ULL) / 65536ULL));
+              } else {
+                  LogPrint("VADC ch 0x83 conversion failed/blocked\n");
+              }
+              if (ReadVadcChannel(0x07, &raw07)) {
+                  LogPrint("VADC ch 0x07 (USBIN) raw=%04x\n", raw07);
               }
 
               Ctx->HwReady = TRUE;
@@ -106,7 +142,7 @@ jobs:
           {
               BATT_SNAPSHOT snap;
               KIRQL irql;
-              UCHAR v0 = 0, v1 = 0;
+              USHORT raw83 = 0, raw07 = 0;
               ULONG mv = 3950, pct = 80;
 
               RtlZeroMemory(&snap, sizeof(snap));
@@ -115,27 +151,30 @@ jobs:
               snap.FullMah = 5000;
               snap.TempTenthsC = 280;
 
-              if (g_VadcObs != NULL && NT_SUCCESS(ObsRead(g_VadcObs, 0x60, &v0)) && NT_SUCCESS(ObsRead(g_VadcObs, 0x61, &v1))) {
-                  ULONG raw = ((ULONG)v1 << 8) | v0;
-                  /* ADC5 16-bit full-scale = 1.875V * 3 (VBAT_SNS 1/3 divider) = 5.625V -> 5625 mV / 65536 */
-                  ULONG calcMv = (ULONG)(((ULONGLONG)raw * 5625ULL) / 65536ULL);
+              if (ReadVadcChannel(0x83, &raw83)) {
+                  ULONG calcMv = (ULONG)(((ULONGLONG)raw83 * 5625ULL) / 65536ULL);
                   if (calcMv >= 2800 && calcMv <= 4500) {
                       mv = calcMv;
                       pct = (mv <= 3400) ? 1 : (mv >= 4350) ? 100 : ((mv - 3400) * 100 / 950);
                   }
               }
+              if (ReadVadcChannel(0x07, &raw07)) {
+                  ULONG usbMv = (ULONG)(((ULONGLONG)raw07 * 18750ULL) / 65536ULL);
+                  snap.OnLine = (usbMv > 4000);
+                  snap.Charging = snap.OnLine && (pct < 100);
+              }
 
               snap.SocTenths = pct * 10;
               snap.VoltageMv = mv;
-              snap.CurrentMa = -450;
+              snap.CurrentMa = snap.Charging ? 1200 : -450;
 
               KeAcquireSpinLock(&Ctx->SnapLock, &irql);
               Ctx->Snap = snap;
               KeReleaseSpinLock(&Ctx->SnapLock, irql);
 
               if (Ctx->Polls < 3 || (Ctx->Polls % 30) == 0) {
-                  LogPrint("BattPoll #%u: pct=%u%% mv=%u mV (vadc60=%02x%02x)\n",
-                           Ctx->Polls, pct, mv, v1, v0);
+                  LogPrint("BattPoll #%u: pct=%u%% mv=%u mV onLine=%u (raw83=%04x raw07=%04x)\n",
+                           Ctx->Polls, pct, mv, snap.OnLine, raw83, raw07);
               }
               Ctx->Polls++;
           }

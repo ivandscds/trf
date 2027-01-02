@@ -1,4 +1,4 @@
-name: Build FogAudio Safe Probe (ADSP 0x53800000 + ReadOnly AmpProbe)
+name: Build FogAudio APR + AW87390 Probe
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
         with:
           repository: MakrSas/topaz-woa
 
-      - name: Configurar ADSP 0x53800000 + APR Q6CORE + Probe AW87390 sin bloqueo
+      - name: Configurar ADSP 0x53800000 + APRv2 + Probe AW87390 (0x58)
         shell: pwsh
         run: |
           $pas = Get-Content drivers\TopazAudio\Pas.c -Raw
@@ -30,10 +30,9 @@ jobs:
             UNREFERENCED_PARAMETER(DestPort); UNREFERENCED_PARAMETER(Opcode);
             if (Len > 64) return;
             ZeroMem (buf, sizeof (buf));
-            /* struct apr_hdr: ver=0, hdr_size=5 (20B), msg_type=1 (SEQCMD) */
             w[0] = (0u) | (5u << 4) | (1u << 8) | ((20u + Len) << 16);
-            w[1] = (0x03u) | (0x03u << 8) | (0x0001u << 16); /* src_svc=CORE(3), src_domain=APPS(3), src_port=1 */
-            w[2] = (0x03u) | (0x02u << 8) | (0x0000u << 16); /* dst_svc=CORE(3), dst_domain=ADSP(2), dst_port=0 */
+            w[1] = (0x03u) | (0x03u << 8) | (0x0001u << 16); /* src_domain=3(APPS), src_svc=3(CORE) */
+            w[2] = (0x02u) | (0x03u << 8) | (0x0000u << 16); /* dst_domain=2(ADSP), dst_svc=3(CORE) */
             w[3] = mToken++;
             w[4] = 0x00010002u;                              /* APRV2_IBASIC_CMD_GET_APRV */
             if (Len > 0 && Payload != NULL) CopyMem (buf + 20, Payload, Len);
@@ -59,7 +58,6 @@ jobs:
           Set-Content drivers\TopazAudio\Gpr.c $gpr -NoNewline
 
           $drv = Get-Content drivers\TopazAudio\driver.c -Raw
-          $drv = $drv -replace 'if \(FileExists \(L"\\\\\?\?\\\\C:\\\\topaz\\\\amp\.probe"\)\)', 'if (TRUE)'
           $drv = $drv -replace 'GprIsUp \(\) && ', ''
           Set-Content drivers\TopazAudio\driver.c $drv -NoNewline
 
